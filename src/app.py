@@ -180,6 +180,16 @@ def ui_test_connection(endpoint: str, token_input: str) -> str:
         return f"CONNECTION FAILED: {e}"
 
 
+def _fill_missing_plot_dims(spec_dict: dict, prompt_text: str) -> dict:
+    if not isinstance(spec_dict, dict):
+        return spec_dict
+    if spec_dict.get("plot_width_ft") is None or spec_dict.get("plot_depth_ft") is None:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:ft|feet|')?\s*(?:x|\*|by)\s*(\d+(?:\.\d+)?)\s*(?:ft|feet|')?", (prompt_text or "").lower())
+        if m:
+            spec_dict["plot_width_ft"] = float(m.group(1))
+            spec_dict["plot_depth_ft"] = float(m.group(2))
+    return spec_dict
+
 def ui_plan_house(
     message: str,
     history: List[Dict[str, str]],
@@ -348,12 +358,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
     exec_output = gr.Textbox(label="BIM Execution & Schedule Output", lines=10, interactive=False)
 
     with gr.Row():
-        one_stop_box = gr.Textbox(
-            label="One-Stop Prompt (Plot, Storeys, Facing, Vastu, Roof, Footings, MEP)",
-            placeholder="Example: 3BHK G+1 East-facing 30x40 ft Vastu house with sloped roof, footings, CW/HW pipes, tank, pump, electric heaters, and electrical circuits",
-            scale=4,
-        )
-        one_stop_btn = gr.Button("One-Stop Prompt -> Build 3D BIM", variant="primary", scale=1)
+        one_stop_btn = gr.Button("One-Stop Prompt -> Build 3D BIM (Uses Prompt Above)", variant="primary")
 
     send_btn.click(
         ui_plan_house,
@@ -396,7 +401,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
 
     one_stop_btn.click(
         _run_one_stop,
-        inputs=[one_stop_box, endpoint_box, token_box, furniture_chk],
+        inputs=[msg_box, endpoint_box, token_box, furniture_chk],
         outputs=[exec_output],
     )
 

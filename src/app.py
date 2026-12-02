@@ -368,7 +368,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
         failed = sum(1 for item in log if not item.get("ok", False))
         report_path = res.get("report_path") or res.get("output_dir") or "output"
         return (
-            f"Spec: {out.get(\"spec\")}\n"
+            f"Spec: {out.get('spec')}\n"
             f"Total MCP Calls: {len(log)} | Failed: {failed}\n"
             f"Report: {report_path}"
         )

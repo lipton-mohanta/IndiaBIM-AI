@@ -5,10 +5,13 @@ Uses httpx + mcp.client.streamable_http. Never logs or prints Bearer tokens.
 """
 import asyncio
 import json
+import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
+from PIL import Image, ImageDraw, ImageFont
+from datetime import datetime
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
@@ -102,6 +105,52 @@ def _resolve_outer_edge_guids(
     return resolved
 
 
+def _edge_segment(loop_pts: List[Tuple[float, float]], edge: str) -> Optional[Tuple[float, float, float, float]]:
+    """Return the outer-wall loop segment closest to the given cardinal edge (NORTH/SOUTH/EAST/WEST)."""
+    horiz: List[Tuple[Tuple[float, float], Tuple[float, float], float, float]] = []
+    vert: List[Tuple[Tuple[float, float], Tuple[float, float], float, float]] = []
+    for a, b in zip(loop_pts, loop_pts[1:] + loop_pts[:1]):
+        x0, y0 = a
+        x1, y1 = b
+        if abs(y1 - y0) <= 1e-6:
+            horiz.append((a, b, (y0 + y1) * 0.5, abs(x1 - x0)))
+        elif abs(x1 - x0) <= 1e-6:
+            vert.append((a, b, (x0 + x1) * 0.5, abs(y1 - y0)))
+    key = (edge or "").upper()
+    if key == "NORTH" and horiz:
+        item = max(horiz, key=lambda i: i[2])
+    elif key == "SOUTH" and horiz:
+        item = min(horiz, key=lambda i: i[2])
+    elif key == "EAST" and vert:
+        item = max(vert, key=lambda i: i[2])
+    elif key == "WEST" and vert:
+        item = min(vert, key=lambda i: i[2])
+    else:
+        return None
+    a, b = item[0], item[1]
+    return (a[0], a[1], b[0], b[1])
+
+
+def _segment_for_opening(
+    op: Dict[str, Any],
+    interior_walls: List[Dict[str, Any]],
+    outer_loop: List[Tuple[float, float]],
+) -> Optional[Tuple[float, float, float, float]]:
+    """Resolve an opening's wall reference (wall_tag or outer_edge) to a raw (x0,y0,x1,y1) segment."""
+    tag = op.get("wall_tag")
+    if tag:
+        for iw in interior_walls or []:
+            if not isinstance(iw, dict) or iw.get("tag") != tag:
+                continue
+            pts = [(float(p[0]), float(p[1])) for p in iw.get("points", []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+            if len(pts) >= 2:
+                return (pts[0][0], pts[0][1], pts[1][0], pts[1][1])
+    edge = op.get("outer_edge")
+    if edge and len(outer_loop) >= 2:
+        return _edge_segment(outer_loop, edge)
+    return None
+
+
 class CadCraftAdapter:
     def __init__(self, endpoint: str = DEFAULT_ENDPOINT, token: Optional[str] = None):
         self.endpoint = endpoint.strip() or DEFAULT_ENDPOINT
@@ -162,6 +211,7 @@ class CadCraftAdapter:
         plan: Dict[str, Any],
         preview_only: bool = False,
         place_furniture: bool = True,
+        run_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
         log: List[Dict[str, Any]] = []
 
@@ -432,7 +482,7 @@ class CadCraftAdapter:
                         problems = await run_tool(session, "bim_problems_list", {})
 
                     failures = [e for e in log if not e.get("ok")]
-                    return {
+                    result = {
                         "ok": len(failures) == 0,
                         "preview_only": preview_only,
                         "total_calls": len(log),
@@ -442,3 +492,496 @@ class CadCraftAdapter:
                         "problems": problems,
                         "log": log,
                     }
+
+                    if not preview_only and result["ok"] and run_dir:
+                        try:
+                            await self.capture_views(plan, run_dir, log)
+                        except Exception as _cap_err:
+                            log.append({"tool": "capture_views", "ok": False, "error": str(_cap_err)})
+
+                    return result
+
+    def _name_lc(self, name: str) -> str:
+        return (name or "").lower()
+
+    def _name_matches(self, name: str, tokens: Tuple[str, ...]) -> bool:
+        n = self._name_lc(name)
+        return any(tk in n for tk in tokens)
+
+    def _load_vfont(self, size: int, bold: bool = False) -> ImageFont.ImageFont:
+        cands = ["arialbd.ttf" if bold else "arial.ttf", "arial.ttf", "segoeui.ttf", "calibri.ttf", "tahoma.ttf"]
+        for cand in cands:
+            try:
+                return ImageFont.truetype(cand, size)
+            except Exception:
+                continue
+        return ImageFont.load_default()
+
+    def _view_transform(
+        self, pts: List[Tuple[float, float]], W: int, H: int, pad: int, bottom_reserve: int = 70
+    ) -> Tuple[float, float, float, float, float]:
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        minx, maxx = min(xs), max(xs)
+        miny, maxy = min(ys), max(ys)
+        if maxx == minx:
+            maxx = minx + 1000.0
+        if maxy == miny:
+            maxy = miny + 1000.0
+        scale = min((W - 2 * pad) / (maxx - minx), (H - pad - bottom_reserve) / (maxy - miny))
+        scale = max(scale, 0.1)
+        return minx, maxx, miny, maxy, scale
+
+    def _loop_points(self, first: Dict[str, Any], box: Dict[str, Any]) -> List[Tuple[float, float]]:
+        slab = first.get("slab_polygon") or []
+        loop = first.get("outer_wall_loop") or slab
+        pts = [(float(p[0]), float(p[1])) for p in loop if isinstance(p, (list, tuple)) and len(p) >= 2]
+        if not pts and box:
+            pts = [
+                (float(box.get("x0", 0)), float(box.get("y0", 0))),
+                (float(box.get("x1", 0)), float(box.get("y0", 0))),
+                (float(box.get("x1", 0)), float(box.get("y1", 0))),
+                (float(box.get("x0", 0)), float(box.get("y1", 0))),
+            ]
+        return pts
+
+    def _render_plan_fallback(self, plan: Dict[str, Any], path: str) -> None:
+        W, H = 960, 740
+        pad = 44
+        PAPER = (250, 246, 238)
+        GRID = (201, 191, 172)
+        EXT_FILL = (180, 98, 64)
+        EXT_OUT = (140, 62, 14)
+        INT_FILL = (218, 208, 190)
+        INT_OUT = (150, 136, 114)
+        DIM = (72, 62, 52)
+        TIMBER = (166, 124, 82)
+        TIMBER_D = (132, 98, 64)
+        INK = (55, 48, 40)
+        MUTED = (100, 90, 80)
+
+        img = Image.new("RGB", (W, H), PAPER)
+        d = ImageDraw.Draw(img)
+        ft = self._load_vfont(18, bold=True)
+        fs = self._load_vfont(13)
+        fs11 = self._load_vfont(10)
+        fsdim = self._load_vfont(9)
+
+        storeys = plan.get("storeys") or []
+        first = storeys[0] if storeys else {}
+        box = plan.get("buildable_box_mm") or {}
+        pts = self._loop_points(first, box)
+        minx, maxx, miny, maxy, scale = self._view_transform(pts, W, H, pad)
+
+        def tx(x: float) -> int:
+            return round(pad + (x - minx) * scale)
+
+        def ty(y: float) -> int:
+            return round(pad + (maxy - y) * scale)
+
+        # Clean architectural drafting grid (1 m spacing)
+        grid_step = 1000.0
+        gx = math.ceil(minx / grid_step) * grid_step
+        while gx <= maxx:
+            px = tx(gx)
+            if pad + 46 <= px <= W - pad:
+                d.line([(px, pad + 46), (px, H - pad - 60)], fill=GRID, width=1)
+            gx += grid_step
+        gy = math.ceil(miny / grid_step) * grid_step
+        while gy <= maxy:
+            py = ty(gy)
+            if pad + 46 <= py <= H - pad - 60:
+                d.line([(pad, py), (W - pad, py)], fill=GRID, width=1)
+            gy += grid_step
+
+        # Title block — top
+        d.rectangle([pad, 10, W - pad, 42], fill=(58, 52, 46), outline=(118, 108, 98))
+        d.text((pad + 10, 14), "INDIA BIM — 2D FLOOR PLAN (drafting fallback)", fill=(250, 246, 238), font=ft)
+        d.text((W - pad - 70, 14), "1:100 @ A4", fill=(180, 170, 158), font=fs11)
+
+        plot = plan.get("plot_mm") or {}
+        d.text((pad, 50), f"Plot {plot.get('width', 0)/1000:.2f}m x {plot.get('depth', 0)/1000:.2f}m  |  {len(storeys)} storey(s)", fill=(90, 80, 70), font=fs)
+
+        # Plot slab
+        if len(pts) >= 3:
+            d.polygon([(tx(p[0]), ty(p[1])) for p in pts], fill=(230, 222, 206), outline=(150, 140, 122))
+
+        # Outer walls — terracotta exterior
+        loop_pts = [(float(p[0]), float(p[1])) for p in (first.get("outer_wall_loop") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+        for a, b in zip(loop_pts, loop_pts[1:] + loop_pts[:1]):
+            d.line([(tx(a[0]), ty(a[1])), (tx(b[0]), ty(b[1]))], fill=EXT_OUT, width=8)
+            d.line([(tx(a[0]), ty(a[1])), (tx(b[0]), ty(b[1]))], fill=EXT_FILL, width=4)
+
+        # Interior walls — off-white
+        for iw in first.get("interior_walls") or []:
+            iw_pts = [(float(p[0]), float(p[1])) for p in iw.get("points", []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+            for a, b in zip(iw_pts, iw_pts[1:]):
+                d.line([(tx(a[0]), ty(a[1])), (tx(b[0]), ty(b[1]))], fill=INT_OUT, width=5)
+                d.line([(tx(a[0]), ty(a[1])), (tx(b[0]), ty(b[1]))], fill=INT_FILL, width=3)
+
+        # Doors and windows — resolved via wall_tag / outer_edge
+        loop_pts2 = loop_pts
+        for op in first.get("openings") or []:
+            seg = _segment_for_opening(op, first.get("interior_walls") or [], loop_pts2)
+            if not seg:
+                continue
+            x0, y0, x1, y1 = seg
+            dx, dy = x1 - x0, y1 - y0
+            length = math.hypot(dx, dy)
+            if length <= 0:
+                continue
+            ux, uy = dx / length, dy / length
+            off = float(op.get("offset", 0) or 0)
+            wid = float(op.get("width", 900) or 900)
+            hgt = float(op.get("height", 2100) or 2100)
+            kind = str(op.get("kind", "")).lower()
+            half = wid / 2.0
+            t0 = max((off - half) / length, 0.0)
+            t1 = min((off + half) / length, 1.0)
+            p0 = (tx(x0 + ux * t0 * length), ty(y0 + uy * t0 * length))
+            p1 = (tx(x0 + ux * t1 * length), ty(y0 + uy * t1 * length))
+            mx, my = (p0[0] + p1[0]) / 2.0, (p0[1] + p1[1]) / 2.0
+            lx, ly = p1[0] - p0[0], p1[1] - p0[1]
+            ln = math.hypot(lx, ly)
+            nx, ny = (-ly / ln, lx / ln) if ln > 0 else (0.0, -1.0)
+            side = 0
+            for rm in first.get("rooms") or []:
+                c = rm.get("center")
+                if c and isinstance(c, (list, tuple)) and len(c) >= 2:
+                    wx, wy = x0 + ux * off, y0 + uy * off
+                    side += 1 if ((float(c[0]) - wx) * (-uy) + (float(c[1]) - wy) * ux) > 0 else -1
+            if kind == "window":
+                d.line([p0, p1], fill=(110, 160, 220), width=5)
+                d.line([(mx - nx * 16, my - ny * 16), (mx + nx * 16, my + ny * 16)], fill=(110, 160, 220), width=2)
+                d.text((mx + nx * 22, my + ny * 22 - 9), f"W {wid/1000:.2f}x{hgt/1000:.2f}m", fill=(70, 120, 180), font=fsdim)
+            else:
+                d.line([p0, p1], fill=(200, 110, 90), width=5)
+                swing = 1 if side >= 0 else -1
+                radius = max(24.0, min(wid, length) * scale * 0.9)
+                a0 = math.degrees(math.atan2(p1[1] - p0[1], p1[0] - p0[0]))
+                d.arc([p0[0] - radius, p0[1] - radius, p0[0] + radius, p0[1] + radius], a0, a0 + 90.0 * swing, fill=(200, 110, 90), width=3)
+                d.text((mx + nx * 22, my + ny * 22 - 9), f"D {wid/1000:.2f}x{hgt/1000:.2f}m", fill=(170, 80, 70), font=fsdim)
+
+        # Rooms — off-white fill with dimension block + timber furniture
+        furn_kinds: Dict[str, Tuple[str, Tuple[float, float], Tuple[int, int, int]]] = {
+            "bedroom": ("bed", (2200.0, 1600.0), TIMBER),
+            "living": ("sofa", (2600.0, 900.0), (150, 140, 120)),
+            "dining": ("table", (1300.0, 1300.0), TIMBER),
+            "kitchen": ("counter", (2500.0, 620.0), (150, 140, 120)),
+            "bath": ("fixtures", (560.0, 420.0), (190, 110, 100)),
+            "office": ("desk", (1200.0, 650.0), TIMBER),
+        }
+        for rm in first.get("rooms") or []:
+            c = rm.get("center")
+            if c and isinstance(c, (list, tuple)) and len(c) >= 2:
+                cx, cy = tx(c[0]), ty(c[1])
+                area = float(rm.get("area_sqm") or 0.0)
+                if area > 0:
+                    side = math.sqrt(area * 1e6)
+                    sp = side * scale * 0.42
+                    d.rectangle([cx - sp, cy - sp, cx + sp, cy + sp], fill=(240, 232, 216), outline=(160, 148, 126))
+                    d.text((cx + sp + 6, cy - 10), f"{side/1000:.2f}m x {side/1000:.2f}m", fill=DIM, font=fsdim)
+                d.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], fill=(180, 98, 64))
+                d.text((cx + 9, cy - 8), f"{rm.get('number', '?')} {rm.get('name', 'Room')}", fill=INK, font=fs)
+                d.text((cx + 9, cy + 8), f"{rm.get('area_sqm', '?')} m2", fill=MUTED, font=fsdim)
+                kind = str(rm.get("kind", "")).lower()
+                info = furn_kinds.get(kind)
+                if info:
+                    _, (fw, fh), fcol = info
+                    fw_px = max(fw * scale * 0.5, 18.0)
+                    fh_px = max(fh * scale * 0.5, 18.0)
+                    d.rectangle([cx - fw_px / 2, cy - fh_px / 2, cx + fw_px / 2, cy + fh_px / 2], fill=fcol, outline=TIMBER_D)
+                    d.text((cx - fw_px / 2 + 2, cy - fh_px / 2 + 2), info[0].upper()[:3], fill=(250, 246, 238), font=fsdim)
+
+        # Compass badge — top right
+        cw, ch = 66, 22
+        cx0, cy0 = W - pad - cw, pad + 8
+        d.rounded_rectangle([cx0, cy0, cx0 + cw, cy0 + ch], radius=10, fill=(180, 98, 64), outline=(140, 62, 14))
+        d.text((cx0 + cw / 2 - 10, cy0 + 2), "N  E  S  W  ↑", fill=(250, 246, 238), font=fs11)
+
+        # Title block — bottom right
+        d.rectangle([W - pad - 260, H - 56, W - pad, H - 18], fill=(58, 52, 46), outline=(118, 108, 98))
+        d.text((W - pad - 252, H - 48), "INDIA BIM-AI", fill=(250, 246, 238), font=fs11)
+        d.text((W - pad - 252, H - 33), f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')}  |  Fallback 2D plan", fill=(180, 170, 158), font=fsdim)
+        img.save(path, "PNG")
+
+    def _render_view3d_fallback(self, plan: Dict[str, Any], path: str) -> None:
+        W, H = 960, 740
+        pad = 44
+        PAPER = (250, 246, 238)
+        GRID = (201, 191, 172)
+        EXT_FILL = (180, 98, 64)
+        EXT_OUT = (140, 62, 14)
+        EXT_TOP = (205, 130, 90)
+        INT_FILL = (218, 208, 190)
+        INT_OUT = (150, 136, 114)
+        DIM = (72, 62, 52)
+        TIMBER = (166, 124, 82)
+        TIMBER_D = (132, 98, 64)
+        INK = (55, 48, 40)
+        MUTED = (100, 90, 80)
+
+        img = Image.new("RGB", (W, H), PAPER)
+        d = ImageDraw.Draw(img)
+        ft = self._load_vfont(18, bold=True)
+        fs = self._load_vfont(13)
+        fs11 = self._load_vfont(10)
+        fsdim = self._load_vfont(9)
+
+        storeys = plan.get("storeys") or []
+        first = storeys[0] if storeys else {}
+        box = plan.get("buildable_box_mm") or {}
+        pts = self._loop_points(first, box)
+        minx, maxx, miny, maxy, scale = self._view_transform(pts, W, H, pad, bottom_reserve=110)
+
+        def tx(x: float) -> int:
+            return round(pad + (x - minx) * scale)
+
+        def ty(y: float) -> int:
+            return round(pad + (maxy - y) * scale)
+
+        ex, ey = 150, 130
+        base_img = [(tx(p[0]), ty(p[1])) for p in pts]
+        top_img = [(tx(p[0]) + ex, ty(p[1]) - ey) for p in pts]
+
+        # Base drafting grid on floor footprint
+        if len(pts) >= 3:
+            grid_step = 1000.0
+            gx = math.ceil(minx / grid_step) * grid_step
+            while gx <= maxx:
+                px = tx(gx)
+                d.line([(px, ty(miny)), (px, ty(maxy))], fill=GRID, width=1)
+                gx += grid_step
+            gy = math.ceil(miny / grid_step) * grid_step
+            while gy <= maxy:
+                py = ty(gy)
+                d.line([(tx(minx), py), (tx(maxx), py)], fill=GRID, width=1)
+                gy += grid_step
+
+        # Title block — top
+        d.rectangle([pad, 10, W - pad, 42], fill=(58, 52, 46), outline=(118, 108, 98))
+        d.text((pad + 10, 14), "INDIA BIM — 3D DOLLHOUSE / EXTERIOR (drafting fallback)", fill=(250, 246, 238), font=ft)
+        d.text((W - pad - 70, 14), "Axonometric @ A4", fill=(180, 170, 158), font=fs11)
+
+        plot = plan.get("plot_mm") or {}
+        d.text((pad, 50), f"Plot {plot.get('width', 0)/1000:.2f}m x {plot.get('depth', 0)/1000:.2f}m  |  {len(storeys)} storey(s)", fill=(90, 80, 70), font=fs)
+
+        if len(pts) >= 3:
+            d.polygon(top_img, fill=(230, 222, 206), outline=(150, 140, 122))
+            d.polygon(base_img, fill=(238, 230, 216), outline=(150, 140, 122))
+            for a, b in zip(base_img, top_img):
+                d.line([a, b], fill=(190, 180, 162), width=2)
+
+        loop_pts = [(float(p[0]), float(p[1])) for p in (first.get("outer_wall_loop") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+        interior_walls = first.get("interior_walls") or []
+        for a, b in zip(loop_pts, loop_pts[1:] + loop_pts[:1]):
+            pa = (tx(a[0]), ty(a[1]))
+            pb = (tx(b[0]), ty(b[1]))
+            quad = [pa, pb, (pb[0] + ex, pb[1] - ey), (pa[0] + ex, pa[1] - ey)]
+            d.polygon(quad, fill=EXT_TOP, outline=EXT_OUT)
+            d.polygon([pa, pb, (pb[0] + ex, pb[1] - ey), (pa[0] + ex, pa[1] - ey)], fill=EXT_FILL)
+            d.line([pa, pb], fill=EXT_OUT, width=3)
+
+        for iw in interior_walls:
+            iw_pts = [(float(p[0]), float(p[1])) for p in iw.get("points", []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+            for a, b in zip(iw_pts, iw_pts[1:]):
+                pa = (tx(a[0]), ty(a[1]))
+                pb = (tx(b[0]), ty(b[1]))
+                qx, qy = int(ex * 0.6), int(ey * 0.6)
+                quad = [pa, pb, (pb[0] + qx, pb[1] - qy), (pa[0] + qx, pa[1] - qy)]
+                d.polygon(quad, fill=(230, 222, 206), outline=INT_OUT)
+                d.polygon([pa, pb, (pb[0] + qx, pb[1] - qy), (pa[0] + qx, pa[1] - qy)], fill=INT_FILL)
+                d.line([pa, pb], fill=INT_OUT, width=2)
+
+        # Doors and windows on walls (base + extruded top edges)
+        for op in first.get("openings") or []:
+            seg = _segment_for_opening(op, interior_walls, loop_pts)
+            if not seg:
+                continue
+            x0, y0, x1, y1 = seg
+            dx, dy = x1 - x0, y1 - y0
+            length = math.hypot(dx, dy)
+            if length <= 0:
+                continue
+            ux, uy = dx / length, dy / length
+            off = float(op.get("offset", 0) or 0)
+            wid = float(op.get("width", 900) or 900)
+            kind = str(op.get("kind", "")).lower()
+            half = wid / 2.0
+            t0 = max((off - half) / length, 0.0)
+            t1 = min((off + half) / length, 1.0)
+            p0 = (tx(x0 + ux * t0 * length), ty(y0 + uy * t0 * length))
+            p1 = (tx(x0 + ux * t1 * length), ty(y0 + uy * t1 * length))
+            p0t = (p0[0] + ex, p0[1] - ey)
+            p1t = (p1[0] + ex, p1[1] - ey)
+            col = (110, 160, 220) if kind == "window" else (200, 110, 90)
+            d.line([p0, p1], fill=col, width=4)
+            d.line([p0t, p1t], fill=(min(255, col[0] + 40), min(255, col[1] + 40), min(255, col[2] + 40)), width=2)
+            d.line([p0, p0t], fill=col, width=1)
+            d.line([p1, p1t], fill=col, width=1)
+            mx, my = (p0[0] + p1[0]) / 2.0, (p0[1] + p1[1]) / 2.0
+            lx, ly = p1[0] - p0[0], p1[1] - p0[1]
+            ln = math.hypot(lx, ly)
+            nx, ny = (-ly / ln, lx / ln) if ln > 0 else (0.0, -1.0)
+            tag = "W" if kind == "window" else "D"
+            d.text((mx + nx * 18, my + ny * 18 - 9), f"{tag} {wid/1000:.2f}m", fill=(70, 60, 50), font=fsdim)
+
+        # Rooms: floor prisms with dimensions + starter furniture prisms
+        furn_kinds: Dict[str, Tuple[str, Tuple[float, float], Tuple[int, int, int]]] = {
+            "bedroom": ("bed", (2200.0, 1600.0), TIMBER),
+            "living": ("sofa", (2600.0, 900.0), (150, 140, 120)),
+            "dining": ("table", (1300.0, 1300.0), TIMBER),
+            "kitchen": ("counter", (2500.0, 620.0), (150, 140, 120)),
+            "bath": ("fixtures", (560.0, 420.0), (190, 110, 100)),
+            "office": ("desk", (1200.0, 650.0), TIMBER),
+        }
+        for rm in first.get("rooms") or []:
+            c = rm.get("center")
+            if not (c and isinstance(c, (list, tuple)) and len(c) >= 2):
+                continue
+            cx, cy = tx(c[0]), ty(c[1])
+            area = float(rm.get("area_sqm") or 0.0)
+            kind = str(rm.get("kind", "")).lower()
+            info = furn_kinds.get(kind)
+
+            def prism(px: float, py: float, hw: float, hh: float, qx: int, qy: int, fill: Tuple[int, int, int], top: Tuple[int, int, int]) -> None:
+                bl = (px - hw, py - hh)
+                br = (px + hw, py - hh)
+                tr = (px + hw, py + hh)
+                tl = (px - hw, py + hh)
+                base = [bl, br, tr, tl]
+                top_poly = [(fx + qx, fy - qy) for (fx, fy) in base]
+                d.polygon(top_poly, fill=top, outline=(150, 140, 122))
+                d.polygon(base, fill=fill, outline=(150, 140, 122))
+                d.line([bl, br], fill=(150, 140, 122), width=1)
+                d.line([br, tr], fill=(150, 140, 122), width=1)
+                d.line([tr, tl], fill=(150, 140, 122), width=1)
+                d.line([tl, bl], fill=(150, 140, 122), width=1)
+                for a, b in zip(base, top_poly):
+                    d.line([a, b], fill=(190, 180, 162), width=1)
+
+            if area > 0:
+                side = math.sqrt(area * 1e6)
+                sp = side * scale * 0.42
+                prism(cx, cy, sp, sp, int(ex * 0.35), int(ey * 0.35), (240, 232, 216), (230, 222, 206))
+                d.text((cx + sp + 6, cy - 10), f"{side/1000:.2f}m x {side/1000:.2f}m", fill=DIM, font=fsdim)
+                d.text((cx + 9, cy - 8), f"{rm.get('number', '?')} {rm.get('name', 'Room')}", fill=INK, font=fs)
+            if info:
+                _, (fw, fh), fcol = info
+                hw = max(fw * scale * 0.5, 18.0) / 2.0
+                hh = max(fh * scale * 0.5, 18.0) / 2.0
+                prism(cx, cy, hw, hh, int(ex * 0.55), int(ey * 0.55), fcol, (min(255, fcol[0] + 40), min(255, fcol[1] + 40), min(255, fcol[2] + 40)))
+                d.text((cx - hw + 2, cy - hh + 2), info[0].upper()[:3], fill=(250, 246, 238), font=fsdim)
+
+        # Compass badge — top right
+        cw, ch = 66, 22
+        cx0, cy0 = W - pad - cw, pad + 8
+        d.rounded_rectangle([cx0, cy0, cx0 + cw, cy0 + ch], radius=10, fill=(180, 98, 64), outline=(140, 62, 14))
+        d.text((cx0 + cw / 2 - 10, cy0 + 2), "N  E  S  W  ↑", fill=(250, 246, 238), font=fs11)
+
+        # Title block — bottom right
+        d.rectangle([W - pad - 260, H - 56, W - pad, H - 18], fill=(58, 52, 46), outline=(118, 108, 98))
+        d.text((W - pad - 252, H - 48), "INDIA BIM-AI", fill=(250, 246, 238), font=fs11)
+        d.text((W - pad - 252, H - 33), f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')}  |  Fallback 3D massing", fill=(180, 170, 158), font=fsdim)
+        img.save(path, "PNG")
+
+    async def capture_views(
+        self,
+        plan: Dict[str, Any],
+        run_dir: str,
+        log: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Optional[str]]:
+        """Capture plan_view.png + view_3d.png via MCP render/screenshot/view tools with PIL fallback."""
+        os.makedirs(run_dir, exist_ok=True)
+        plan_path = os.path.join(run_dir, "plan_view.png")
+        view3d_path = os.path.join(run_dir, "view_3d.png")
+        result: Dict[str, Optional[str]] = {"plan": None, "view_3d": None}
+
+        tool_names: List[str] = []
+        plan_ok: Optional[str] = None
+        view_ok: Optional[str] = None
+        try:
+            async with httpx.AsyncClient(headers=self._headers, timeout=self._timeout) as client:
+                async with streamable_http_client(self.endpoint, http_client=client) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await asyncio.wait_for(session.initialize(), timeout=20.0)
+                        tools_res = await asyncio.wait_for(session.list_tools(), timeout=30.0)
+                        tool_names = [getattr(t, "name", str(t)) for t in (getattr(tools_res, "tools", None) or [])]
+                        print("[CadCraftAdapter] capture_views: all MCP tools:", tool_names)
+                        render_like = [n for n in tool_names if self._name_matches(n, ("render", "screenshot", "capture", "snapshot", "view", "camera"))]
+                        print("[CadCraftAdapter] capture_views: render/screenshot/capture/view/camera-like tools:", render_like)
+
+                        plan_candidates = [
+                            n for n in tool_names
+                            if self._name_matches(n, ("render", "view", "screenshot", "capture", "snapshot", "export", "image"))
+                            and self._name_matches(n, ("plan", "floor", "2d", "top", "ortho", "elevation"))
+                        ]
+                        view3d_candidates = [
+                            n for n in tool_names
+                            if self._name_matches(n, ("render", "view", "screenshot", "capture", "snapshot", "export", "image"))
+                            and self._name_matches(n, ("3d", "three", "dollhouse", "persp", "exterior", "axon", "iso"))
+                        ]
+                        generic = [
+                            n for n in tool_names
+                            if self._name_matches(n, ("render", "screenshot", "capture", "snapshot"))
+                            and n not in plan_candidates
+                            and n not in view3d_candidates
+                        ]
+
+                        async def attempt(sess: ClientSession, candidates: List[str], target_path: str) -> Optional[str]:
+                            for name in candidates:
+                                variants = [
+                                    {"output_path": target_path, "format": "png"},
+                                    {"path": target_path, "format": "png"},
+                                    {"file": target_path, "format": "png"},
+                                    {"output": target_path, "format": "png"},
+                                    {"output_path": target_path},
+                                    {"path": target_path},
+                                    {},
+                                ]
+                                for args in variants:
+                                    try:
+                                        res = await asyncio.wait_for(session.call_tool(name, args), timeout=60.0)
+                                        parsed = self._extract_result(res)
+                                        if log is not None:
+                                            log.append({"tool": name, "capture": True, "args": args, "ok": parsed.get("ok", False), "result": parsed})
+                                        if parsed.get("ok"):
+                                            for key in ("path", "file", "filepath", "output_path", "output", "png", "image", "file_path"):
+                                                v = parsed.get(key)
+                                                if isinstance(v, str) and os.path.exists(v):
+                                                    return v
+                                            if os.path.exists(target_path):
+                                                return target_path
+                                    except Exception:
+                                        continue
+                            return None
+
+                        if plan_candidates:
+                            plan_ok = await attempt(session, plan_candidates, plan_path)
+                        if not plan_ok and generic:
+                            plan_ok = await attempt(session, generic, plan_path)
+                        if view3d_candidates:
+                            view_ok = await attempt(session, view3d_candidates, view3d_path)
+                        if not view_ok and generic:
+                            view_ok = await attempt(session, generic, view3d_path)
+        except Exception:
+            plan_ok = view_ok = None
+
+        if not plan_ok:
+            try:
+                self._render_plan_fallback(plan, plan_path)
+                if os.path.exists(plan_path):
+                    plan_ok = plan_path
+            except Exception:
+                pass
+        if not view_ok:
+            try:
+                self._render_view3d_fallback(plan, view3d_path)
+                if os.path.exists(view3d_path):
+                    view_ok = view3d_path
+            except Exception:
+                pass
+
+        result["plan"] = plan_ok
+        result["view_3d"] = view_ok
+        return result

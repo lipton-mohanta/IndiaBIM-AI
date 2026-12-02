@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import inspect
 import asyncio
@@ -88,10 +88,12 @@ def refine_spec_with_ollama(
     spec: dict[str, Any],
     ollama_url: str = "http://127.0.0.1:11434",
     model: str = "qwen2.5-coder:3b",
-    timeout_sec: float = 8.0,
+    timeout_sec: float = 12.0,
 ) -> dict[str, Any]:
     """Optionally refine parsed fields using local Ollama; falls back silently if offline."""
+    spec["_requested_model"] = model
     if not spec.get("prompt"):
+        spec["_model_used"] = "local-rule-parser"
         return spec
     sys_msg = (
         "Extract JSON keys if clearly stated: plot_width_ft (float), plot_depth_ft (float), "
@@ -118,6 +120,7 @@ def refine_spec_with_ollama(
         content = ((raw.get("message") or {}).get("content") or "").strip()
         match = re.search(r"\{.*\}", content, re.DOTALL)
         if not match:
+            spec["_model_used"] = f"local-rule-fallback (invalid JSON from {model})"
             return spec
         parsed = json.loads(match.group(0))
         if isinstance(parsed.get("storeys"), int) and 1 <= parsed["storeys"] <= 8:
@@ -131,8 +134,9 @@ def refine_spec_with_ollama(
         for key in ("plot_width_ft", "plot_depth_ft"):
             if isinstance(parsed.get(key), (int, float)) and 10.0 <= float(parsed[key]) <= 500.0:
                 spec[key] = float(parsed[key])
-    except (url_error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
-        pass
+        spec["_model_used"] = model
+    except (url_error.URLError, TimeoutError, ValueError, json.JSONDecodeError, OSError):
+        spec["_model_used"] = f"local-rule-fallback ({model} unavailable)"
     return spec
 
 
@@ -144,11 +148,19 @@ def build_from_prompt(
     place_furniture: bool = True,
     use_ollama: bool = False,
     ollama_model: str = "qwen2.5-coder:3b",
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Parse a single natural-language prompt, generate the BIM plan, and execute in BimCraft."""
+    selected_model = (model or "").strip() or ollama_model
+    if model and model.strip():
+        use_ollama = True
+
     spec = parse_prompt_spec(prompt)
     if use_ollama:
-        spec = refine_spec_with_ollama(spec, model=ollama_model)
+        spec = refine_spec_with_ollama(spec, model=selected_model)
+    else:
+        spec["_requested_model"] = selected_model
+        spec["_model_used"] = "local-rule-parser"
 
     import dataclasses as _dc
     hs_cls = generate_parametric_plan.__annotations__.get("spec")

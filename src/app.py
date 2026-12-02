@@ -1,4 +1,4 @@
-﻿r"""
+r"""
 Local Browser AI Interface (Gradio) for IndiaBIM-AI.
 Connects to local Ollama + CadCraft Studio MCP Bridge.
 """
@@ -20,7 +20,7 @@ from bim_core import (
     generate_parametric_plan,
     validate_and_normalize_spec,
 )
-from cadcraft_adapter import CadCraftAdapter, DEFAULT_ENDPOINT
+from cadcraft_adapter import CadCraftAdapter, DEFAULT_ENDPOINT, resolve_token, save_token
 
 OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
 OUTPUT_DIR = r"C:\Users\lipto\IndiaBIM-AI\output"
@@ -144,6 +144,7 @@ def parse_with_ollama(prompt: str, model_choice: str, ref_summary: Optional[str]
 
 def ui_test_connection(endpoint: str, token_input: str) -> str:
     try:
+        if token_input and token_input.strip(): save_token(token_input)
         adapter = CadCraftAdapter(endpoint=endpoint, token=token_input or None)
         res = asyncio.run(adapter.read_only_preflight())
         return (
@@ -240,6 +241,7 @@ def ui_execute_bim(
     if not state or "plan" not in state:
         return "No parametric plan generated yet. Describe a house in the chat first."
     try:
+        if token_input and token_input.strip(): save_token(token_input)
         adapter = CadCraftAdapter(endpoint=endpoint, token=token_input or None)
         res = asyncio.run(
             adapter.execute_parametric_plan(

@@ -3,7 +3,12 @@ __pycache__/
 *.pyc
 .env
 output/
+build/
+dist/
+*.spec
 *.ifc
 *.usda
 *.usdc
 *.usdz
+.indiabim_token
+.aider*

@@ -1,4 +1,5 @@
-﻿r"""
+from pathlib import Path
+r"""
 Swappable MCP Bridge Adapter for CadCraft Studio 0.12 / BimCraft.
 Uses httpx + mcp.client.streamable_http. Never logs or prints Bearer tokens.
 """
@@ -14,15 +15,38 @@ from mcp.client.streamable_http import streamable_http_client
 DEFAULT_ENDPOINT = "http://127.0.0.1:47615/mcp"
 
 
-def resolve_token(override_token: Optional[str] = None) -> str:
-    tok = (override_token or os.environ.get("CADCRAFT_MCP_TOKEN", "")).strip()
+TOKEN_CACHE_FILE = Path.home() / ".indiabim_token"
+
+def save_token(token: str) -> None:
+    tok = (token or "").strip()
     if tok.lower().startswith("bearer "):
         tok = tok[7:].strip()
+    if not tok:
+        return
+    os.environ["CADCRAFT_MCP_TOKEN"] = tok
+    try:
+        TOKEN_CACHE_FILE.write_text(tok, encoding="utf-8")
+    except Exception:
+        pass
+
+def resolve_token(override_token: Optional[str] = None) -> str:
+    tok = (override_token or os.environ.get("CADCRAFT_MCP_TOKEN", "")).strip()
+    if not tok and TOKEN_CACHE_FILE.exists():
+        try:
+            tok = TOKEN_CACHE_FILE.read_text(encoding="utf-8").strip()
+        except Exception:
+            tok = ""
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    if tok and override_token:
+        save_token(tok)
     return tok
 
 
-def _wall_segment(wall: Dict[str, Any]) -> Optional[Tuple[float, float, float, float]]:
-    a = wall.get("a") or wall.get("start") or wall.get("p0")
+def _wall_segment(wall: Any) -> Optional[Tuple[float, float, float, float]]:
+    if not isinstance(wall, dict):
+        return None
+    a = wall.get("start") or wall.get("a") or wall.get("p0")
     b = wall.get("b") or wall.get("end") or wall.get("p1")
     if (
         isinstance(a, (list, tuple))
@@ -162,7 +186,18 @@ class CadCraftAdapter:
                     desc = await run_tool(session, "bim_model_describe", {})
                     levels_by_elev = {}
                     for lv in desc.get("levels", []):
-                        levels_by_elev[round(float(lv.get("elevation", 0)))] = lv.get("GlobalId") or lv.get("name")
+                        for elev_key in ("elevation", "elev", "z", "height"):
+                            elev_value = lv.get(elev_key)
+                            if elev_value is None:
+                                continue
+                            try:
+                                elev = round(float(elev_value))
+                            except (TypeError, ValueError):
+                                continue
+                            level_id = lv.get("GlobalId") or lv.get("name")
+                            if level_id:
+                                levels_by_elev[elev] = level_id
+                                break
 
                     for st in plan["storeys"]:
                         elev = round(float(st["elevation_mm"]))
@@ -174,14 +209,6 @@ class CadCraftAdapter:
                             "kind": "concrete",
                             "use": "slab",
                             "thickness": 150,
-                            "preview": preview_only,
-                        })
-
-                        await run_tool(session, "bim_walls_add", {
-                            "level": lvl_id,
-                            "points": st["outer_wall_loop"],
-                            "closed": True,
-                            "type": st["outer_wall_type"],
                             "preview": preview_only,
                         })
 
@@ -197,9 +224,18 @@ class CadCraftAdapter:
                             "preview": preview_only,
                         })
                         outer_walls = outer_wall_res.get("walls") or outer_wall_res.get("created") or []
-                        for ow in outer_walls:
-                            guid = ow.get("GlobalId") if isinstance(ow, dict) else str(ow)
+                        outer_loop = st["outer_wall_loop"]
+                        outer_segments = list(zip(outer_loop, outer_loop[1:] + outer_loop[:1]))
+                        for idx, ow in enumerate(outer_walls):
+                            guid = (
+                                ow.get("GlobalId") or ow.get("id") or ow.get("guid")
+                                if isinstance(ow, dict)
+                                else str(ow)
+                            )
                             seg = _wall_segment(ow)
+                            if not seg and idx < len(outer_segments):
+                                start, end = outer_segments[idx]
+                                seg = (float(start[0]), float(start[1]), float(end[0]), float(end[1]))
                             if guid and seg:
                                 all_walls.append({
                                     "guid": guid,
@@ -252,7 +288,7 @@ class CadCraftAdapter:
                             bx1 = float(plan["buildable_box_mm"]["x1"])
                             by1 = float(plan["buildable_box_mm"]["y1"])
                             walls_list = w_list_res.get("walls") if isinstance(w_list_res.get("walls"), list) else []
-                            outer_edge_guids = _resolve_outer_edge_guids(walls_list, bx0, by0, bx1, by1)
+                            outer_edge_guids = _resolve_outer_edge_guids(all_walls + walls_list, bx0, by0, bx1, by1)
 
                             for op in st["openings"]:
                                 target_wall = (
@@ -302,9 +338,60 @@ class CadCraftAdapter:
                                 if place_furniture and rm["kind"] in {"bedroom", "living", "dining", "kitchen", "bath", "office"}:
                                     await run_tool(session, "bim_furniture_add", {
                                         "level": lvl_id,
+                                        "room": idx,
                                         "at": rm["center"],
                                         "kind": rm["kind"],
                                     })
+
+                        for pipe_run in st.get("mep_runs", []):
+                            await run_tool(session, "bim_mep_run_add", {
+                                "level": lvl_id,
+                                "system": pipe_run["system"],
+                                "points": pipe_run["points"],
+                                "diameter": pipe_run["diameter_mm"],
+                                "preview": preview_only,
+                            })
+
+                        electrical = st.get("electrical", {})
+                        devices_res = await run_tool(session, "bim_devices_add", {
+                            "level": lvl_id,
+                            "devices": electrical.get("devices", []),
+                            "preview": preview_only,
+                        })
+                        created_devices = (
+                            devices_res.get("devices")
+                            or devices_res.get("created")
+                            or devices_res.get("GlobalIds")
+                            or devices_res.get("ids")
+                            or []
+                        )
+                        device_ids: List[str] = []
+                        for device in created_devices:
+                            if isinstance(device, dict):
+                                device_id = device.get("GlobalId") or device.get("id") or device.get("guid")
+                            else:
+                                device_id = str(device)
+                            if device_id:
+                                device_ids.append(device_id)
+                        for circuit in electrical.get("circuits", []):
+                            await run_tool(session, "bim_circuit_add", {
+                                "level": lvl_id,
+                                "name": circuit["name"],
+                                "devices": device_ids,
+                                "preview": preview_only,
+                            })
+
+                    for equipment in plan.get("equipment", []):
+                        equipment_level = equipment.get("level_name")
+                        equipment_args: Dict[str, Any] = {
+                            "level": levels_by_elev.get(round(float(equipment["elevation_mm"])), equipment_level),
+                            "at": equipment["at"],
+                            "kind": equipment["kind"],
+                            "preview": preview_only,
+                        }
+                        if "values" in equipment:
+                            equipment_args["values"] = equipment["values"]
+                        await run_tool(session, "bim_equipment_add", equipment_args)
 
                     terrace = plan.get("terrace")
                     if terrace:

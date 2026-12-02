@@ -145,6 +145,14 @@ def generate_parametric_plan(spec: HouseSpec) -> Dict[str, Any]:
 
     storeys_plan: List[Dict[str, Any]] = []
     nbc_warnings: List[str] = []
+    equipment_plan: List[Dict[str, Any]] = [
+        {
+            "kind": "pump",
+            "level_name": "Level 1",
+            "elevation_mm": elevations[0],
+            "at": [round(x0 + 400), round(y0 + 400)],
+        }
+    ]
 
     for s in range(1, spec.storeys + 1):
         level_name = f"Level {s}"
@@ -202,6 +210,38 @@ def generate_parametric_plan(spec: HouseSpec) -> Dict[str, Any]:
             elif rm["kind"] == "bath" and rm["area_sqm"] < 1.8:
                 nbc_warnings.append(f"NBC 2016 Check: {rm['name']} ({rm['area_sqm']} m2) is below 1.8 m2 minimum.")
 
+        bath_room = next(rm for rm in rooms_meta if rm["kind"] == "bath")
+        bath_x, bath_y = bath_room["center"]
+        service_runs = [
+            {
+                "system": "cw",
+                "points": [[x_bath - 100, y_front], [bath_x - 100, bath_y]],
+                "diameter_mm": 20,
+            },
+            {
+                "system": "hw",
+                "points": [[x_bath - 200, y_front], [bath_x - 200, bath_y]],
+                "diameter_mm": 20,
+            },
+        ]
+        equipment_plan.append({
+            "kind": "heater",
+            "level_name": level_name,
+            "elevation_mm": elevations[s - 1],
+            "at": [bath_x, bath_y],
+            "values": {"fuel": "electric"},
+        })
+
+        electrical_devices = []
+        for room in rooms_meta:
+            cx, cy = room["center"]
+            suffix = room["number"]
+            electrical_devices.extend([
+                {"name": f"L{s}_{suffix}_LIGHT", "kind": "light", "at": [cx, cy]},
+                {"name": f"L{s}_{suffix}_SWITCH", "kind": "switch", "at": [cx - 300, cy - 300]},
+                {"name": f"L{s}_{suffix}_SOCKET", "kind": "socket", "at": [cx + 300, cy]},
+            ])
+
         stairs = []
         if spec.has_staircase and (s < spec.storeys or spec.has_terrace):
             stairs.append({
@@ -224,6 +264,14 @@ def generate_parametric_plan(spec: HouseSpec) -> Dict[str, Any]:
             "stairs": stairs,
             "rooms": rooms_meta,
             "columns": column_points,
+            "mep_runs": service_runs,
+            "electrical": {
+                "devices": electrical_devices,
+                "circuits": [{
+                    "name": f"Level {s} Lighting and Power",
+                    "device_names": [device["name"] for device in electrical_devices],
+                }],
+            },
         })
 
     terrace_plan = None
@@ -235,6 +283,12 @@ def generate_parametric_plan(spec: HouseSpec) -> Dict[str, Any]:
             "parapet_loop": [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]],
             "parapet_height_mm": 1050,
         }
+    equipment_plan.append({
+        "kind": "tank",
+        "level_name": terrace_plan["level_name"] if terrace_plan else f"Level {spec.storeys}",
+        "elevation_mm": terrace_plan["elevation_mm"] if terrace_plan else elevations[-1],
+        "at": [round(x1 - 1000), round(y1 - 1000)],
+    })
 
     return {
         "plot_mm": {"width": plot_w, "depth": plot_d},
@@ -242,6 +296,7 @@ def generate_parametric_plan(spec: HouseSpec) -> Dict[str, Any]:
         "elevations_mm": elevations,
         "storeys": storeys_plan,
         "terrace": terrace_plan,
+        "equipment": equipment_plan,
         "nbc_warnings": nbc_warnings,
         "disclaimer": spec.disclaimer,
     }

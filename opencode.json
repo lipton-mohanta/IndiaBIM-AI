@@ -1,4 +1,4 @@
-﻿{
+{
   "$schema": "https://opencode.ai/config.json",
   "model": "ollama/cadcraft-qwen:latest",
   "provider": {
@@ -11,7 +11,10 @@
       "models": {
         "cadcraft-qwen:latest": {
           "name": "CadCraft Qwen",
-          "limit": { "context": 32768, "output": 8192 }
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          }
         }
       }
     }
@@ -19,7 +22,12 @@
   "mcp": {
     "cadcraft": {
       "type": "local",
-      "command": ["npx.cmd", "-y", "@getcadcraft/mcp", "connect"],
+      "command": [
+        "npx.cmd",
+        "-y",
+        "@getcadcraft/mcp",
+        "connect"
+      ],
       "enabled": false
     }
   }

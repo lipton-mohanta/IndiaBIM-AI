@@ -1,3 +1,16 @@
+DEFAULT_ENDPOINT = "http://127.0.0.1:47615/mcp"
+try:
+    from cadcraft_adapter import DEFAULT_ENDPOINT as _CC_ENDPOINT
+    if _CC_ENDPOINT:
+        DEFAULT_ENDPOINT = _CC_ENDPOINT
+except ImportError:
+    try:
+        from src.cadcraft_adapter import DEFAULT_ENDPOINT as _CC_ENDPOINT
+        if _CC_ENDPOINT:
+            DEFAULT_ENDPOINT = _CC_ENDPOINT
+    except ImportError:
+        pass
+
 r"""
 Local Browser AI Interface (Gradio) for IndiaBIM-AI.
 Connects to local Ollama + CadCraft Studio MCP Bridge.

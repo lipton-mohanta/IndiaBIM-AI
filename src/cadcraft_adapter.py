@@ -184,8 +184,15 @@ class CadCraftAdapter:
                         return {"ok": False, "stage": "levels", "error": lvl_res, "log": log}
 
                     desc = await run_tool(session, "bim_model_describe", {})
+                    desc_data = desc
+                    if not desc_data.get("levels") and isinstance(desc.get("text"), str):
+                        try:
+                            desc_data = json.loads(desc["text"])
+                        except Exception:
+                            desc_data = desc
+                    raw_levels = (desc_data.get("levels") or []) + (lvl_res.get("levels") or [])
                     levels_by_elev = {}
-                    for lv in desc.get("levels", []):
+                    for lv in raw_levels:
                         for elev_key in ("elevation", "elev", "z", "height"):
                             elev_value = lv.get(elev_key)
                             if elev_value is None:
@@ -396,7 +403,11 @@ class CadCraftAdapter:
                     terrace = plan.get("terrace")
                     if terrace:
                         t_elev = round(float(terrace["elevation_mm"]))
-                        t_lvl_id = levels_by_elev.get(t_elev, terrace["level_name"])
+                        if levels_by_elev:
+                            nearest_elev = min(levels_by_elev.keys(), key=lambda e: abs(e - t_elev))
+                            t_lvl_id = levels_by_elev[nearest_elev]
+                        else:
+                            t_lvl_id = terrace["level_name"]
                         await run_tool(session, "bim_floor_add", {
                             "level": t_lvl_id,
                             "points": terrace["slab_polygon"],

@@ -1,3 +1,11 @@
+def save_token(token: str):
+    import os
+    val = (token or '').strip()
+    if val:
+        os.environ['CADCRAFT_MCP_TOKEN'] = val
+        os.environ['BIMCRAFT_MCP_TOKEN'] = val
+    return val
+
 DEFAULT_ENDPOINT = "http://127.0.0.1:47615/mcp"
 try:
     from cadcraft_adapter import DEFAULT_ENDPOINT as _CC_ENDPOINT

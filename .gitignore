@@ -12,3 +12,5 @@ dist/
 *.usdz
 .indiabim_token
 .aider*
+
+rust_cli/target/

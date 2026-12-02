@@ -1,3 +1,35 @@
+
+STUDIO_CSS = """
+.gradio-container {
+    max-width: 1360px !important;
+    margin: auto !important;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif !important;
+}
+.studio-hero-card {
+    background: linear-gradient(135deg, rgba(234, 88, 12, 0.14), rgba(30, 41, 59, 0.75)) !important;
+    border: 1px solid rgba(251, 146, 60, 0.35) !important;
+    border-radius: 14px !important;
+    padding: 14px 18px !important;
+    margin-bottom: 10px !important;
+}
+.studio-action-bar {
+    background: rgba(15, 23, 42, 0.65) !important;
+    border: 1px solid rgba(148, 163, 184, 0.2) !important;
+    border-radius: 12px !important;
+    padding: 10px 12px !important;
+}
+button.primary {
+    background: linear-gradient(90deg, #ea580c, #f97316) !important;
+    border: none !important;
+    color: #ffffff !important;
+    font-weight: 600 !important;
+    border-radius: 10px !important;
+}
+button.primary:hover {
+    filter: brightness(1.08) !important;
+}
+"""
+
 def save_token(token: str):
     import os
     val = (token or '').strip()
@@ -299,7 +331,7 @@ def ui_execute_bim(
         import traceback; return "EXECUTION ERROR:\n" + "".join(traceback.format_exception(e))
 
 
-with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
+with gr.Blocks(css=STUDIO_CSS, title="IndiaBIM-AI Studio") as demo:
     gr.Markdown("# IndiaBIM-AI — Local Residential BIM Automation")
     gr.Markdown(f"> {DISCLAIMER_TEXT}")
 
@@ -341,7 +373,8 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
             with gr.Row():
                 vastu_chk = gr.Checkbox(label="Apply Optional Vastu Zoning (Safety/NBC overrides)", value=False)
                 facing_dd = gr.Dropdown(choices=["East", "North", "West", "South"], value="East", label="Plot Facing")
-                send_btn = gr.Button("Generate Parametric Plan", variant="primary")
+                send_btn = gr.Button("Plan Only (Preview JSON)", variant="secondary")
+                one_stop_btn = gr.Button("One-Stop Prompt -> Build 3D BIM", variant="primary")
 
         with gr.Column(scale=2):
             with gr.Tabs():
@@ -357,8 +390,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
 
     exec_output = gr.Textbox(label="BIM Execution & Schedule Output", lines=10, interactive=False)
 
-    with gr.Row():
-        one_stop_btn = gr.Button("One-Stop Prompt -> Build 3D BIM (Uses Prompt Above)", variant="primary")
+
 
     send_btn.click(
         ui_plan_house,

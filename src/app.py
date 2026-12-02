@@ -5,11 +5,14 @@ Connects to local Ollama + CadCraft Studio MCP Bridge.
 import asyncio
 import json
 import os
+import re
+import shutil
 from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import gradio as gr
 from openai import OpenAI
+from PIL import Image
 
 from bim_core import (
     DISCLAIMER_TEXT,
@@ -20,7 +23,7 @@ from bim_core import (
 from cadcraft_adapter import CadCraftAdapter, DEFAULT_ENDPOINT
 
 OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
-OUTPUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "output")
+OUTPUT_DIR = r"C:\Users\lipto\IndiaBIM-AI\output"
 
 SYSTEM_PROMPT = r"""You are an Indian residential architecture & BIM specification parser.
 Extract the user's house requirements into a strict JSON object with these keys ONLY:
@@ -46,13 +49,78 @@ Rules:
 - Return ONLY valid JSON."""
 
 
-def parse_with_ollama(prompt: str, model_choice: str) -> Dict[str, Any]:
-    client = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
-    models = [model_choice, "cadcraft-qwen", "qwen3.5:4b"]
+def _append_turn(history: List[Dict[str, str]], user_msg: str, bot_msg: str) -> List[Dict[str, str]]:
+    updated = list(history or [])
+    updated.append({"role": "user", "content": user_msg})
+    updated.append({"role": "assistant", "content": bot_msg})
+    return updated
+
+
+def _describe_ref_image(ref_image_path: Optional[str]) -> Tuple[Optional[str], Dict[str, Any]]:
+    if not ref_image_path or not os.path.exists(ref_image_path):
+        return None, {}
+    fname = os.path.basename(ref_image_path)
+    info: Dict[str, Any] = {"source_path": ref_image_path, "filename": fname}
+    try:
+        with Image.open(ref_image_path) as im:
+            info["format"] = im.format or "JPEG"
+            info["width_px"], info["height_px"] = im.size
+    except Exception:
+        pass
+    dims_note = f" ({info['width_px']}x{info['height_px']} px)" if "width_px" in info else ""
+    return f"[Reference JPG attached: {fname}{dims_note}]", info
+
+
+def _fallback_parse(prompt: str, ref_summary: Optional[str] = None) -> Dict[str, Any]:
+    low = prompt.lower()
+    dims = re.findall(r"(\d+(?:\.\d+)?)\s*(?:ft|feet|')\s*[x×by-]\s*(\d+(?:\.\d+)?)\s*(?:ft|feet|')?", low)
+    w_ft = float(dims[0][0]) if dims else None
+    d_ft = float(dims[0][1]) if dims else None
+
+    storeys = None
+    if any(k in low for k in ["single-storey", "single storey", "one-storey", "one storey", "1 storey", "g+0"]):
+        storeys = 1
+    elif any(k in low for k in ["two-storey", "two storey", "2-storey", "2 storey", "duplex", "g+1"]):
+        storeys = 2
+    elif any(k in low for k in ["three-storey", "three storey", "3-storey", "3 storey", "g+2"]):
+        storeys = 3
+    else:
+        m_st = re.search(r"(\d+)\s*[-\s]*stor(?:ey|ies)", low)
+        if m_st:
+            storeys = int(m_st.group(1))
+
+    m_bed = re.search(r"(\d+)\s*[-\s]*(?:bedroom|bhk)", low)
+    bedrooms = int(m_bed.group(1)) if m_bed else None
+
+    assumptions = ["Parsed via fast local fallback after Ollama timeout/unavailable."]
+    if ref_summary:
+        assumptions.append(f"Visual reference noted for manual review: {ref_summary}")
+
+    return {
+        "project_name": f"House_{int(w_ft or 30)}x{int(d_ft or 40)}_G+{(storeys or 2)-1}",
+        "plot_width_ft": w_ft,
+        "plot_depth_ft": d_ft,
+        "storeys": storeys,
+        "bedrooms": bedrooms,
+        "bathrooms": max(2, bedrooms or 3),
+        "has_living": "living" in low or True,
+        "has_kitchen": "kitchen" in low or True,
+        "has_staircase": "stair" in low or (storeys or 2) > 1,
+        "has_terrace": "terrace" in low or True,
+        "vastu_enabled": "vastu" in low,
+        "plot_facing": "North" if "north" in low else ("South" if "south" in low else ("West" if "west" in low else "East")),
+        "assumptions": assumptions,
+        "_model_used": "local-rule-fallback",
+    }
+
+
+def parse_with_ollama(prompt: str, model_choice: str, ref_summary: Optional[str] = None) -> Dict[str, Any]:
+    effective_prompt = f"{prompt}\n{ref_summary}" if ref_summary else prompt
+    client = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama", timeout=25.0)
+    models = [model_choice, "qwen3.5:4b", "cadcraft-qwen"]
     seen = set()
     ordered_models = [m for m in models if m and not (m in seen or seen.add(m))]
 
-    last_err = None
     for m in ordered_models:
         try:
             resp = client.chat.completions.create(
@@ -61,15 +129,17 @@ def parse_with_ollama(prompt: str, model_choice: str) -> Dict[str, Any]:
                 response_format={"type": "json_object"},
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
+                    {"role": "user", "content": effective_prompt},
                 ],
             )
             data = json.loads(resp.choices[0].message.content or "{}")
+            if ref_summary:
+                data.setdefault("assumptions", []).append(f"Visual reference noted: {ref_summary}")
             data["_model_used"] = m
             return data
-        except Exception as e:
-            last_err = e
-    raise RuntimeError(f"Ollama error ({ordered_models}): {last_err}")
+        except Exception:
+            continue
+    return _fallback_parse(prompt, ref_summary=ref_summary)
 
 
 def ui_test_connection(endpoint: str, token_input: str) -> str:
@@ -86,19 +156,20 @@ def ui_test_connection(endpoint: str, token_input: str) -> str:
 
 def ui_plan_house(
     message: str,
-    history: List[Tuple[str, str]],
+    history: List[Dict[str, str]],
     model_name: str,
     vastu_override: bool,
     facing: str,
-) -> Tuple[List[Tuple[str, str]], str, str, Dict[str, Any]]:
-    if not message.strip():
-        return history, "", "", {}
+    ref_image: Optional[str],
+) -> Tuple[List[Dict[str, str]], str, str, Dict[str, Any]]:
+    ref_summary, ref_info = _describe_ref_image(ref_image)
+    if not message.strip() and not ref_summary:
+        return history or [], "", "", {}
 
-    try:
-        raw = parse_with_ollama(message, model_name)
-    except Exception as e:
-        history.append((message, f"Ollama parsing error: {e}"))
-        return history, "", "", {}
+    effective_msg = message.strip() or "Design a residential house based on the uploaded reference JPG."
+    display_user_msg = f"{effective_msg}\n{ref_summary}" if ref_summary else effective_msg
+
+    raw = parse_with_ollama(effective_msg, model_name, ref_summary=ref_summary)
 
     if vastu_override:
         raw["vastu_enabled"] = True
@@ -108,8 +179,7 @@ def ui_plan_house(
     missing = check_missing_info(raw)
     if missing:
         q_text = "Before generating geometry, please specify:\n" + "\n".join(f"- {m}" for m in missing)
-        history.append((message, q_text))
-        return history, json.dumps(raw, indent=2), "", {}
+        return _append_turn(history, display_user_msg, q_text), json.dumps(raw, indent=2), "", {}
 
     spec, notes = validate_and_normalize_spec(raw)
     plan = generate_parametric_plan(spec)
@@ -119,8 +189,20 @@ def ui_plan_house(
     run_dir = os.path.join(OUTPUT_DIR, f"{spec.project_name}_{ts}")
     os.makedirs(run_dir, exist_ok=True)
 
+    saved_ref_path: Optional[str] = None
+    if ref_info.get("source_path") and os.path.exists(ref_info["source_path"]):
+        ext = os.path.splitext(ref_info["filename"] or "reference.jpg")[1] or ".jpg"
+        saved_ref_path = os.path.join(run_dir, f"reference{ext.lower()}")
+        shutil.copy2(ref_info["source_path"], saved_ref_path)
+        ref_info["saved_in_run_dir"] = saved_ref_path
+
+    spec_dict = spec.to_dict()
+    if ref_info:
+        spec_dict["reference_image"] = ref_info
+        plan["reference_image"] = ref_info
+
     with open(os.path.join(run_dir, "house_specification.json"), "w", encoding="utf-8") as f:
-        json.dump(spec.to_dict(), f, indent=2, ensure_ascii=False)
+        json.dump(spec_dict, f, indent=2, ensure_ascii=False)
     with open(os.path.join(run_dir, "parametric_geometry_plan.json"), "w", encoding="utf-8") as f:
         json.dump(plan, f, indent=2, ensure_ascii=False)
 
@@ -129,6 +211,8 @@ def ui_plan_house(
         f"- **Plot:** {spec.plot_width_ft} ft x {spec.plot_depth_ft} ft ({plan['plot_mm']['width']} x {plan['plot_mm']['depth']} mm)",
         f"- **Storeys:** {spec.storeys} + Terrace ({'Yes' if spec.has_terrace else 'No'}) | **Vastu:** {'Enabled (advisory)' if spec.vastu_enabled else 'Off'}",
     ]
+    if saved_ref_path:
+        lines.append(f"- **Reference JPG:** Saved to `{saved_ref_path}`")
     for st in plan["storeys"]:
         rms = ", ".join(f"{r['name']} ({r['area_sqm']} m2)" for r in st["rooms"])
         lines.append(f"- **{st['level_name']}:** {rms}")
@@ -138,8 +222,12 @@ def ui_plan_house(
             lines.append(f"- {n}")
     lines.append(f"\nSaved JSON files to `{run_dir}`.\nReview the plan, then click **Dry-Run Preview** or **Build 3D BIM Model**.")
 
-    history.append((message, "\n".join(lines)))
-    return history, json.dumps(spec.to_dict(), indent=2), json.dumps(plan, indent=2), {"plan": plan, "run_dir": run_dir}
+    return (
+        _append_turn(history, display_user_msg, "\n".join(lines)),
+        json.dumps(spec_dict, indent=2),
+        json.dumps(plan, indent=2),
+        {"plan": plan, "run_dir": run_dir},
+    )
 
 
 def ui_execute_bim(
@@ -171,7 +259,7 @@ def ui_execute_bim(
             f"{json.dumps(res.get('failures') or res.get('schedules') or {'status': 'OK'}, indent=2)[:6000]}"
         )
     except Exception as e:
-        return f"EXECUTION ERROR: {e}"
+        import traceback; return "EXECUTION ERROR:\n" + "".join(traceback.format_exception(e))
 
 
 with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
@@ -206,6 +294,13 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
                 placeholder="e.g., Design a two-storey 3-bedroom house on a 30 ft x 40 ft plot, with a living room, kitchen, bathrooms, staircase, doors, windows, and a terrace.",
                 label="Describe Your House",
             )
+            ref_img_box = gr.Image(
+                type="filepath",
+                format="jpg",
+                sources=["upload"],
+                height=180,
+                label="Reference Floor Plan / Elevation JPG (Optional)",
+            )
             with gr.Row():
                 vastu_chk = gr.Checkbox(label="Apply Optional Vastu Zoning (Safety/NBC overrides)", value=False)
                 facing_dd = gr.Dropdown(choices=["East", "North", "West", "South"], value="East", label="Plot Facing")
@@ -227,12 +322,12 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
 
     send_btn.click(
         ui_plan_house,
-        inputs=[msg_box, chatbot, model_box, vastu_chk, facing_dd],
+        inputs=[msg_box, chatbot, model_box, vastu_chk, facing_dd, ref_img_box],
         outputs=[chatbot, spec_json_box, plan_json_box, plan_state],
     )
     msg_box.submit(
         ui_plan_house,
-        inputs=[msg_box, chatbot, model_box, vastu_chk, facing_dd],
+        inputs=[msg_box, chatbot, model_box, vastu_chk, facing_dd, ref_img_box],
         outputs=[chatbot, spec_json_box, plan_json_box, plan_state],
     )
     preview_btn.click(
@@ -248,4 +343,3 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
 
 if __name__ == "__main__":
     demo.launch(server_name="127.0.0.1", server_port=7860, inbrowser=True)
-

@@ -5,7 +5,7 @@ Uses httpx + mcp.client.streamable_http. Never logs or prints Bearer tokens.
 import asyncio
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from mcp import ClientSession
@@ -19,6 +19,63 @@ def resolve_token(override_token: Optional[str] = None) -> str:
     if tok.lower().startswith("bearer "):
         tok = tok[7:].strip()
     return tok
+
+
+def _wall_segment(wall: Dict[str, Any]) -> Optional[Tuple[float, float, float, float]]:
+    a = wall.get("a") or wall.get("start") or wall.get("p0")
+    b = wall.get("b") or wall.get("end") or wall.get("p1")
+    if (
+        isinstance(a, (list, tuple))
+        and isinstance(b, (list, tuple))
+        and len(a) >= 2
+        and len(b) >= 2
+    ):
+        try:
+            return float(a[0]), float(a[1]), float(b[0]), float(b[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _resolve_outer_edge_guids(
+    walls: List[Dict[str, Any]],
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+) -> Dict[str, str]:
+    resolved: Dict[str, str] = {}
+    horiz: List[Tuple[str, float, float, float, float]] = []
+    vert: List[Tuple[str, float, float, float, float]] = []
+
+    for w in walls:
+        if not isinstance(w, dict):
+            continue
+        guid = w.get("GlobalId") or w.get("id") or w.get("guid")
+        seg = _wall_segment(w)
+        if not guid or not seg:
+            continue
+        x0, y0, x1, y1 = seg
+        dx = abs(x1 - x0)
+        dy = abs(y1 - y0)
+        if dx >= dy:
+            horiz.append((str(guid), x0, y0, x1, y1))
+        else:
+            vert.append((str(guid), x0, y0, x1, y1))
+
+    if horiz:
+        best_south = min(horiz, key=lambda item: (abs(((item[2] + item[4]) * 0.5) - by0), -abs(item[3] - item[1])))
+        best_north = min(horiz, key=lambda item: (abs(((item[2] + item[4]) * 0.5) - by1), -abs(item[3] - item[1])))
+        resolved["SOUTH"] = best_south[0]
+        resolved["NORTH"] = best_north[0]
+
+    if vert:
+        best_west = min(vert, key=lambda item: (abs(((item[1] + item[3]) * 0.5) - bx0), -abs(item[4] - item[2])))
+        best_east = min(vert, key=lambda item: (abs(((item[1] + item[3]) * 0.5) - bx1), -abs(item[4] - item[2])))
+        resolved["WEST"] = best_west[0]
+        resolved["EAST"] = best_east[0]
+
+    return resolved
 
 
 class CadCraftAdapter:
@@ -128,6 +185,31 @@ class CadCraftAdapter:
                             "preview": preview_only,
                         })
 
+                        # Collect ALL walls (outer + interior) with GlobalIds, level, coords, and tags
+                        all_walls: List[Dict[str, Any]] = []
+                        
+                        # Outer walls from bim_walls_add
+                        outer_wall_res = await run_tool(session, "bim_walls_add", {
+                            "level": lvl_id,
+                            "points": st["outer_wall_loop"],
+                            "closed": True,
+                            "type": st["outer_wall_type"],
+                            "preview": preview_only,
+                        })
+                        outer_walls = outer_wall_res.get("walls") or outer_wall_res.get("created") or []
+                        for ow in outer_walls:
+                            guid = ow.get("GlobalId") if isinstance(ow, dict) else str(ow)
+                            seg = _wall_segment(ow)
+                            if guid and seg:
+                                all_walls.append({
+                                    "guid": guid,
+                                    "level": lvl_id,
+                                    "start": (seg[0], seg[1]),
+                                    "end": (seg[2], seg[3]),
+                                    "tag": None,  # outer walls have no tag
+                                })
+
+                        # Interior walls from bim_walls_add
                         wall_tag_to_guid: Dict[str, str] = {}
                         for iw in st["interior_walls"]:
                             iw_res = await run_tool(session, "bim_walls_add", {
@@ -139,10 +221,19 @@ class CadCraftAdapter:
                             })
                             created_walls = iw_res.get("walls") or iw_res.get("created") or []
                             if created_walls and isinstance(created_walls, list):
-                                first = created_walls[0]
-                                guid = first.get("GlobalId") if isinstance(first, dict) else str(first)
-                                if guid:
-                                    wall_tag_to_guid[iw["tag"]] = guid
+                                for cw in created_walls:
+                                    guid = cw.get("GlobalId") if isinstance(cw, dict) else str(cw)
+                                    seg = _wall_segment(cw)
+                                    if guid and seg:
+                                        all_walls.append({
+                                            "guid": guid,
+                                            "level": lvl_id,
+                                            "start": (seg[0], seg[1]),
+                                            "end": (seg[2], seg[3]),
+                                            "tag": iw["tag"],
+                                        })
+                                    if guid:
+                                        wall_tag_to_guid[iw["tag"]] = guid
 
                         await run_tool(session, "bim_columns_add", {
                             "level": lvl_id,
@@ -155,30 +246,20 @@ class CadCraftAdapter:
                         })
 
                         if not preview_only:
-                            outer_edge_guids: Dict[str, str] = {}
                             w_list_res = await run_tool(session, "bim_walls_list", {"level": lvl_id})
-                            bx0 = plan["buildable_box_mm"]["x0"]
-                            by0 = plan["buildable_box_mm"]["y0"]
-                            bx1 = plan["buildable_box_mm"]["x1"]
-                            by1 = plan["buildable_box_mm"]["y1"]
-
-                            for w in w_list_res.get("walls", []):
-                                a = w.get("a", [0, 0])
-                                b = w.get("b", [0, 0])
-                                guid = w.get("GlobalId")
-                                if not guid:
-                                    continue
-                                if abs(a[1] - by0) < 50 and abs(b[1] - by0) < 50:
-                                    outer_edge_guids["SOUTH"] = guid
-                                elif abs(a[1] - by1) < 50 and abs(b[1] - by1) < 50:
-                                    outer_edge_guids["NORTH"] = guid
-                                elif abs(a[0] - bx0) < 50 and abs(b[0] - bx0) < 50:
-                                    outer_edge_guids["WEST"] = guid
-                                elif abs(a[0] - bx1) < 50 and abs(b[0] - bx1) < 50:
-                                    outer_edge_guids["EAST"] = guid
+                            bx0 = float(plan["buildable_box_mm"]["x0"])
+                            by0 = float(plan["buildable_box_mm"]["y0"])
+                            bx1 = float(plan["buildable_box_mm"]["x1"])
+                            by1 = float(plan["buildable_box_mm"]["y1"])
+                            walls_list = w_list_res.get("walls") if isinstance(w_list_res.get("walls"), list) else []
+                            outer_edge_guids = _resolve_outer_edge_guids(walls_list, bx0, by0, bx1, by1)
 
                             for op in st["openings"]:
-                                target_wall = wall_tag_to_guid.get(op["wall_tag"]) if "wall_tag" in op else outer_edge_guids.get(op.get("outer_edge", ""))
+                                target_wall = (
+                                    wall_tag_to_guid.get(op["wall_tag"])
+                                    if "wall_tag" in op
+                                    else outer_edge_guids.get(op.get("outer_edge", ""))
+                                )
                                 if not target_wall:
                                     log.append({"tool": "bim_opening_add", "ok": False, "error": f"Wall unresolved for {op}"})
                                     continue

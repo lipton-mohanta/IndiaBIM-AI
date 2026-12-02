@@ -20,7 +20,11 @@ from bim_core import (
     generate_parametric_plan,
     validate_and_normalize_spec,
 )
-from cadcraft_adapter import CadCraftAdapter, DEFAULT_ENDPOINT, resolve_token, save_token
+from cadcraft_adapter import CadCraftAdapter
+try:
+    from prompt_studio import build_from_prompt
+except ImportError:
+    from src.prompt_studio import build_from_prompt, DEFAULT_ENDPOINT, resolve_token, save_token
 
 OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
 OUTPUT_DIR = r"C:\Users\lipto\IndiaBIM-AI\output"
@@ -322,6 +326,14 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
 
     exec_output = gr.Textbox(label="BIM Execution & Schedule Output", lines=10, interactive=False)
 
+    with gr.Row():
+        one_stop_box = gr.Textbox(
+            label="One-Stop Prompt (Plot, Storeys, Facing, Vastu, Roof, Footings, MEP)",
+            placeholder="Example: 3BHK G+1 East-facing 30x40 ft Vastu house with sloped roof, footings, CW/HW pipes, tank, pump, electric heaters, and electrical circuits",
+            scale=4,
+        )
+        one_stop_btn = gr.Button("One-Stop Prompt -> Build 3D BIM", variant="primary", scale=1)
+
     send_btn.click(
         ui_plan_house,
         inputs=[msg_box, chatbot, model_box, vastu_chk, facing_dd, ref_img_box],
@@ -340,6 +352,30 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
     build_btn.click(
         lambda st, ep, tk, fu: ui_execute_bim(st, ep, tk, False, fu),
         inputs=[plan_state, endpoint_box, token_box, furniture_chk],
+        outputs=[exec_output],
+    )
+
+    def _run_one_stop(prompt_text, ep, tk, fu):
+        out = build_from_prompt(
+            prompt=prompt_text or "",
+            endpoint=(ep or "").strip() or "http://127.0.0.1:47615/mcp",
+            token=(tk or "").strip() or None,
+            preview_only=False,
+            place_furniture=bool(fu),
+        )
+        res = out.get("result") or {}
+        log = res.get("log") or []
+        failed = sum(1 for item in log if not item.get("ok", False))
+        report_path = res.get("report_path") or res.get("output_dir") or "output"
+        return (
+            f"Spec: {out.get(\"spec\")}\n"
+            f"Total MCP Calls: {len(log)} | Failed: {failed}\n"
+            f"Report: {report_path}"
+        )
+
+    one_stop_btn.click(
+        _run_one_stop,
+        inputs=[one_stop_box, endpoint_box, token_box, furniture_chk],
         outputs=[exec_output],
     )
 

@@ -1,13 +1,19 @@
 ﻿from __future__ import annotations
 
+import inspect
+import asyncio
 import json
 import re
 from typing import Any
 from urllib import error as url_error
 from urllib import request as url_request
 
-from bim_core import generate_parametric_plan
-from cadcraft_adapter import CadCraftAdapter, DEFAULT_ENDPOINT, resolve_token
+try:
+    from bim_core import generate_parametric_plan
+    from cadcraft_adapter import CadCraftAdapter, DEFAULT_ENDPOINT, resolve_token
+except ImportError:
+    from src.bim_core import generate_parametric_plan
+    from src.cadcraft_adapter import CadCraftAdapter, DEFAULT_ENDPOINT, resolve_token
 
 
 def parse_prompt_spec(prompt: str) -> dict[str, Any]:
@@ -144,20 +150,74 @@ def build_from_prompt(
     if use_ollama:
         spec = refine_spec_with_ollama(spec, model=ollama_model)
 
-    plan = generate_parametric_plan(
-        plot_width_ft=spec["plot_width_ft"],
-        plot_depth_ft=spec["plot_depth_ft"],
-        storeys=spec["storeys"],
-        facing=spec["facing"],
-        vastu=spec["vastu"],
-        include_furniture=place_furniture,
-    )
+    import dataclasses as _dc
+    hs_cls = generate_parametric_plan.__annotations__.get("spec")
+    if not isinstance(hs_cls, type):
+        from bim_core import HouseSpec as hs_cls
+
+    hs_fields = {f.name for f in _dc.fields(hs_cls)}
+    ft_to_mm = 304.8
+    w_mm = spec["plot_width_ft"] * ft_to_mm
+    d_mm = spec["plot_depth_ft"] * ft_to_mm
+
+    import re as _re
+    _bhk_match = _re.search(r"\b([1-6])\s*bhk\b", (spec.get("prompt") or "").lower())
+    _bedrooms = int(_bhk_match.group(1)) if _bhk_match else max(1, min(4, spec["storeys"] + 1))
+    _bathrooms = max(1, _bedrooms)
+
+    field_candidates = {
+        "project_name": "Prompt Studio Residence",
+        "plot_width_ft": spec["plot_width_ft"],
+        "plot_depth_ft": spec["plot_depth_ft"],
+        "storeys": spec["storeys"],
+        "bedrooms": _bedrooms,
+        "bathrooms": _bathrooms,
+        "has_living": True,
+        "has_kitchen": True,
+        "has_staircase": spec["storeys"] > 1,
+        "has_terrace": spec["roof_style"] == "flat",
+        "vastu_enabled": spec["vastu"],
+        "plot_facing": spec["facing"],
+        "plot_width_mm": w_mm,
+        "plot_depth_mm": d_mm,
+        "width_mm": w_mm,
+        "depth_mm": d_mm,
+        "width_ft": spec["plot_width_ft"],
+        "depth_ft": spec["plot_depth_ft"],
+        "floors": spec["storeys"],
+        "num_storeys": spec["storeys"],
+        "facing": spec["facing"],
+        "vastu": spec["vastu"],
+        "apply_vastu": spec["vastu"],
+        "roof_style": spec["roof_style"],
+        "include_furniture": place_furniture,
+        "place_furniture": place_furniture,
+        "include_footings": spec.get("include_footings", True),
+        "include_mep": spec.get("include_cw_hw", True),
+        "include_plumbing": spec.get("include_cw_hw", True),
+        "include_electrical": spec.get("include_electrical", True),
+        "prompt": spec.get("prompt", ""),
+    }
+    init_kwargs = {k: v for k, v in field_candidates.items() if k in hs_fields}
+    house_spec = hs_cls(**init_kwargs)
+    plan = generate_parametric_plan(house_spec)
     plan["prompt_spec"] = spec
 
     adapter = CadCraftAdapter(endpoint=endpoint, token=token or resolve_token())
-    result = adapter.execute_parametric_plan(
+    coro_or_res = adapter.execute_parametric_plan(
         plan,
         preview_only=preview_only,
         place_furniture=place_furniture,
     )
+    if asyncio.iscoroutine(coro_or_res):
+        try:
+            result = asyncio.run(coro_or_res)
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            try:
+                result = loop.run_until_complete(coro_or_res)
+            finally:
+                loop.close()
+    else:
+        result = coro_or_res
     return {"spec": spec, "plan": plan, "result": result}

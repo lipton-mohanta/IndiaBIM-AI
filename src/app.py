@@ -379,5 +379,8 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
         outputs=[exec_output],
     )
 
+
+DEFAULT_ENDPOINT = globals().get("DEFAULT_ENDPOINT") or "http://127.0.0.1:47615/mcp"
+
 if __name__ == "__main__":
     demo.launch(server_name="127.0.0.1", server_port=7860, inbrowser=True)

@@ -4,6 +4,7 @@ Swappable MCP Bridge Adapter for CadCraft Studio 0.12 / BimCraft.
 Uses httpx + mcp.client.streamable_http. Never logs or prints Bearer tokens.
 """
 import asyncio
+import csv
 import json
 import math
 import os
@@ -44,6 +45,94 @@ def resolve_token(override_token: Optional[str] = None) -> str:
     if tok and override_token:
         save_token(tok)
     return tok
+
+
+def export_plumbing_sanitary_schedule(plan: Dict[str, Any], run_dir: str) -> Optional[str]:
+    """Export plumbing_sanitary_vastu_schedule.csv with utilities, supply/drainage paths, and latrines."""
+    vastu_utils = plan.get("vastu_utilities", {})
+    if not vastu_utils.get("enabled"):
+        return None
+
+    csv_path = os.path.join(run_dir, "plumbing_sanitary_vastu_schedule.csv")
+    try:
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            # Header
+            writer.writerow([
+                "Category", "Name", "Type", "Level", "X_mm", "Y_mm", "Zone",
+                "Diameter_mm", "Capacity_L", "Material", "Notes"
+            ])
+
+            # Utilities
+            for u in vastu_utils.get("utilities", []):
+                x, y = u.get("at", [0, 0])
+                writer.writerow([
+                    "Utility",
+                    u.get("name", ""),
+                    u.get("type", ""),
+                    u.get("level", ""),
+                    x, y,
+                    u.get("zone", ""),
+                    u.get("diameter_mm", ""),
+                    u.get("capacity_litres", ""),
+                    "",
+                    u.get("notes", ""),
+                ])
+
+            # Latrines
+            for lat in vastu_utils.get("latrines", []):
+                x, y = lat.get("at", [0, 0])
+                writer.writerow([
+                    "Latrine",
+                    lat.get("name", ""),
+                    lat.get("type", ""),
+                    lat.get("level", ""),
+                    x, y,
+                    "",
+                    "",
+                    "",
+                    "",
+                    lat.get("notes", ""),
+                ])
+
+            # Supply paths
+            for sp in vastu_utils.get("supply_paths", []):
+                pts = sp.get("points", [])
+                for i, (px, py) in enumerate(pts):
+                    writer.writerow([
+                        "Supply Path",
+                        sp.get("name", ""),
+                        sp.get("system", ""),
+                        "Plot/Terrace",
+                        px, py,
+                        "",
+                        sp.get("diameter_mm", ""),
+                        "",
+                        sp.get("material", ""),
+                        f"Point {i+1}/{len(pts)}: {sp.get('notes', '')}",
+                    ])
+
+            # Drainage paths
+            for dp in vastu_utils.get("drainage_paths", []):
+                pts = dp.get("points", [])
+                for i, (px, py) in enumerate(pts):
+                    writer.writerow([
+                        "Drainage Path",
+                        dp.get("name", ""),
+                        dp.get("system", ""),
+                        "Plot/Level",
+                        px, py,
+                        "",
+                        dp.get("diameter_mm", ""),
+                        "",
+                        dp.get("material", ""),
+                        f"Point {i+1}/{len(pts)}: {dp.get('notes', '')}",
+                    ])
+
+        return csv_path
+    except Exception as e:
+        print(f"[CadCraftAdapter] Failed to export plumbing schedule: {e}")
+        return None
 
 
 def _wall_segment(wall: Any) -> Optional[Tuple[float, float, float, float]]:
@@ -400,43 +489,64 @@ class CadCraftAdapter:
                                         "kind": rm["kind"],
                                     })
 
-                        for pipe_run in st.get("mep_runs", []):
-                            await run_tool(session, "bim_mep_run_add", {
-                                "level": lvl_id,
-                                "system": pipe_run["system"],
-                                "points": pipe_run["points"],
-                                "diameter": pipe_run["diameter_mm"],
-                                "preview": preview_only,
-                            })
-
-                        electrical = st.get("electrical", {})
-                        devices_res = await run_tool(session, "bim_devices_add", {
+                    for pipe_run in st.get("mep_runs", []):
+                        await run_tool(session, "bim_mep_run_add", {
                             "level": lvl_id,
-                            "devices": electrical.get("devices", []),
+                            "system": pipe_run["system"],
+                            "points": pipe_run["points"],
+                            "diameter": pipe_run["diameter_mm"],
                             "preview": preview_only,
                         })
-                        created_devices = (
-                            devices_res.get("devices")
-                            or devices_res.get("created")
-                            or devices_res.get("GlobalIds")
-                            or devices_res.get("ids")
-                            or []
-                        )
-                        device_ids: List[str] = []
-                        for device in created_devices:
-                            if isinstance(device, dict):
-                                device_id = device.get("GlobalId") or device.get("id") or device.get("guid")
-                            else:
-                                device_id = str(device)
-                            if device_id:
-                                device_ids.append(device_id)
-                        for circuit in electrical.get("circuits", []):
-                            await run_tool(session, "bim_circuit_add", {
-                                "level": lvl_id,
-                                "name": circuit["name"],
-                                "devices": device_ids,
-                                "preview": preview_only,
-                            })
+
+                    # Add Vastu supply/drainage paths as MEP runs on ground level (level 1)
+                    if not preview_only and lvl_id == levels_by_elev.get(elevations[0], "Level 1"):
+                        vastu_utils = plan.get("vastu_utilities", {})
+                        if vastu_utils.get("enabled"):
+                            for supply in vastu_utils.get("supply_paths", []):
+                                await run_tool(session, "bim_mep_run_add", {
+                                    "level": lvl_id,
+                                    "system": supply["system"],
+                                    "points": supply["points"],
+                                    "diameter": supply["diameter_mm"],
+                                    "preview": preview_only,
+                                })
+                            for drainage in vastu_utils.get("drainage_paths", []):
+                                await run_tool(session, "bim_mep_run_add", {
+                                    "level": lvl_id,
+                                    "system": drainage["system"],
+                                    "points": drainage["points"],
+                                    "diameter": drainage["diameter_mm"],
+                                    "preview": preview_only,
+                                })
+
+                    electrical = st.get("electrical", {})
+                    devices_res = await run_tool(session, "bim_devices_add", {
+                        "level": lvl_id,
+                        "devices": electrical.get("devices", []),
+                        "preview": preview_only,
+                    })
+                    created_devices = (
+                        devices_res.get("devices")
+                        or devices_res.get("created")
+                        or devices_res.get("GlobalIds")
+                        or devices_res.get("ids")
+                        or []
+                    )
+                    device_ids: List[str] = []
+                    for device in created_devices:
+                        if isinstance(device, dict):
+                            device_id = device.get("GlobalId") or device.get("id") or device.get("guid")
+                        else:
+                            device_id = str(device)
+                        if device_id:
+                            device_ids.append(device_id)
+                    for circuit in electrical.get("circuits", []):
+                        await run_tool(session, "bim_circuit_add", {
+                            "level": lvl_id,
+                            "name": circuit["name"],
+                            "devices": device_ids,
+                            "preview": preview_only,
+                        })
 
                     for equipment in plan.get("equipment", []):
                         equipment_level = equipment.get("level_name")
@@ -498,6 +608,13 @@ class CadCraftAdapter:
                             await self.capture_views(plan, run_dir, log)
                         except Exception as _cap_err:
                             log.append({"tool": "capture_views", "ok": False, "error": str(_cap_err)})
+                        # Export plumbing/sanitary Vastu schedule
+                        try:
+                            csv_path = export_plumbing_sanitary_schedule(plan, run_dir)
+                            if csv_path:
+                                log.append({"tool": "export_schedule", "ok": True, "csv_path": csv_path})
+                        except Exception as _csv_err:
+                            log.append({"tool": "export_schedule", "ok": False, "error": str(_csv_err)})
 
                     return result
 
@@ -692,6 +809,72 @@ class CadCraftAdapter:
                     fh_px = max(fh * scale * 0.5, 18.0)
                     d.rectangle([cx - fw_px / 2, cy - fh_px / 2, cx + fw_px / 2, cy + fh_px / 2], fill=fcol, outline=TIMBER_D)
                     d.text((cx - fw_px / 2 + 2, cy - fh_px / 2 + 2), info[0].upper()[:3], fill=(250, 246, 238), font=fsdim)
+
+        # Vastu utilities — borewell, overhead tank, septic, supply/drainage paths, latrines
+        vastu_utils = plan.get("vastu_utilities", {})
+        if vastu_utils.get("enabled"):
+            # Colors for utilities
+            BW_COL = (30, 144, 255)      # Dodger blue - borewell
+            OT_COL = (255, 165, 0)       # Orange - overhead tank
+            ST_COL = (139, 69, 19)       # Saddle brown - septic tank
+            SUP_COL = (30, 144, 255)     # Blue - supply
+            DRN_COL = (139, 69, 19)      # Brown - drainage
+            LAT_COL = (178, 34, 34)      # Firebrick - latrine
+            PATH_DASH = (10, 5)          # Dash pattern
+
+            def draw_dashed_line(draw: ImageDraw.ImageDraw, xy, fill, width=2):
+                # Simple dashed line approximation
+                x0, y0, x1, y1 = xy
+                dx, dy = x1 - x0, y1 - y0
+                dist = math.hypot(dx, dy)
+                if dist == 0:
+                    return
+                steps = max(int(dist / 8), 1)
+                for i in range(steps):
+                    if i % 2 == 0:
+                        t0 = i / steps
+                        t1 = min((i + 1) / steps, 1.0)
+                        sx = x0 + dx * t0
+                        sy = y0 + dy * t0
+                        ex = x0 + dx * t1
+                        ey = y0 + dy * t1
+                        draw.line([(sx, sy), (ex, ey)], fill=fill, width=width)
+
+            # Borewell
+            for u in vastu_utils.get("utilities", []):
+                ux, uy = u.get("at", [0, 0])
+                px, py = tx(ux), ty(uy)
+                if u["type"] == "borewell":
+                    d.ellipse([px - 10, py - 10, px + 10, py + 10], fill=BW_COL, outline=(0, 90, 200), width=2)
+                    d.text((px + 14, py - 8), "BW", fill=BW_COL, font=fsdim)
+                    d.text((px + 14, py + 2), "Borewell", fill=INK, font=fsdim)
+                elif u["type"] == "overhead_tank":
+                    d.rectangle([px - 14, py - 10, px + 14, py + 10], fill=OT_COL, outline=(200, 120, 0), width=2)
+                    d.text((px + 18, py - 8), "OT", fill=OT_COL, font=fsdim)
+                    d.text((px + 18, py + 2), "O/H Tank", fill=INK, font=fsdim)
+                elif u["type"] == "septic_tank":
+                    d.rectangle([px - 12, py - 8, px + 12, py + 8], fill=ST_COL, outline=(100, 50, 10), width=2)
+                    d.text((px + 16, py - 8), "ST", fill=ST_COL, font=fsdim)
+                    d.text((px + 16, py + 2), "Septic", fill=INK, font=fsdim)
+
+            # Supply paths (dashed blue)
+            for sp in vastu_utils.get("supply_paths", []):
+                pts = sp.get("points", [])
+                for a, b in zip(pts, pts[1:]):
+                    draw_dashed_line(d, (tx(a[0]), ty(a[1]), tx(b[0]), ty(b[1])), SUP_COL, width=2)
+
+            # Drainage paths (dashed brown)
+            for dp in vastu_utils.get("drainage_paths", []):
+                pts = dp.get("points", [])
+                for a, b in zip(pts, pts[1:]):
+                    draw_dashed_line(d, (tx(a[0]), ty(a[1]), tx(b[0]), ty(b[1])), DRN_COL, width=2)
+
+            # Latrines
+            for lat in vastu_utils.get("latrines", []):
+                lx, ly = lat.get("at", [0, 0])
+                px, py = tx(lx), ty(ly)
+                d.rectangle([px - 6, py - 6, px + 6, py + 6], fill=LAT_COL, outline=(130, 20, 20), width=1)
+                d.text((px + 10, py - 6), "WC", fill=LAT_COL, font=fsdim)
 
         # Compass badge — top right
         cw, ch = 66, 22

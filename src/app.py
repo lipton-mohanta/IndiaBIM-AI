@@ -597,6 +597,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
                 elem_classes=["ref-upload"],
             )
             furniture_chk = gr.Checkbox(label="Include Starter Furniture", value=True)
+            vastu_auto_chk = gr.Checkbox(label="Vastu Auto-Placement (Borewell, Tanks, Piping & Septic/Latrine)", value=True)
             with gr.Row(equal_height=False):
                 preview_btn = gr.Button("Dry-Run Preview in BimCraft (Safe)", scale=1, min_width=160)
                 build_btn = gr.Button("Build 3D BIM Model in BimCraft", variant="stop", scale=1, min_width=160)
@@ -644,6 +645,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
         ep: str,
         tok: str,
         fu: bool,
+        vastu_auto: bool,
         ref_info: Dict[str, Any],
         model_name: Optional[str],
         preview_only: bool,
@@ -668,6 +670,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
             model=selected_model,
         )
         spec = out.get("spec") or {}
+        spec["vastu_auto_placement"] = bool(vastu_auto)
         plan = out.get("plan") or {}
         model_used = spec.get("_model_used") or selected_model
         vastu_html = _vastu_html(spec, plan)
@@ -721,7 +724,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
             vastu_html,
         )
 
-    def _chat_turn(user_msg, history, ep, tok, fu, ref_image, model_name):
+    def _chat_turn(user_msg, history, ep, tok, fu, vastu_auto, ref_image, model_name):
         hist = list(history or [])
         clean = (user_msg or "").strip()
         ref_summary, ref_info = _describe_ref_image(ref_image)
@@ -746,6 +749,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
                 ep=ep,
                 tok=tok,
                 fu=bool(fu),
+                vastu_auto=bool(vastu_auto),
                 ref_info=ref_info,
                 model_name=model_name,
                 preview_only=False,
@@ -776,7 +780,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
                 gr.update(),
             )
 
-    def _run_preview_or_build(state, user_msg, ep, tok, fu, ref_image, model_name, preview_only: bool):
+    def _run_preview_or_build(state, user_msg, ep, tok, fu, vastu_auto, ref_image, model_name, preview_only: bool):
         clean = (user_msg or "").strip()
         ref_summary, ref_info = _describe_ref_image(ref_image)
         prior_prompt = (state or {}).get("last_prompt") if isinstance(state, dict) else None
@@ -790,6 +794,7 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
                     ep=ep,
                     tok=tok,
                     fu=bool(fu),
+                    vastu_auto=bool(vastu_auto),
                     ref_info=ref_info,
                     model_name=model_name,
                     preview_only=preview_only,
@@ -803,24 +808,24 @@ with gr.Blocks(title="IndiaBIM-AI Studio") as demo:
         return msg, gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
 
     preview_btn.click(
-        fn=lambda st, msg, ep, tk, fu, img, md: _run_preview_or_build(st, msg, ep, tk, fu, img, md, True),
-        inputs=[plan_state, chat_in, endpoint_box, token_box, furniture_chk, ref_img_box, model_box],
+        fn=lambda st, msg, ep, tk, fu, vastu_auto, img, md: _run_preview_or_build(st, msg, ep, tk, fu, vastu_auto, img, md, True),
+        inputs=[plan_state, chat_in, endpoint_box, token_box, furniture_chk, vastu_auto_chk, ref_img_box, model_box],
         outputs=[exec_output, plan_view_image, view_3d_image, plan_json_box, boq_box, plan_state, vastu_panel],
     )
     build_btn.click(
-        fn=lambda st, msg, ep, tk, fu, img, md: _run_preview_or_build(st, msg, ep, tk, fu, img, md, False),
-        inputs=[plan_state, chat_in, endpoint_box, token_box, furniture_chk, ref_img_box, model_box],
+        fn=lambda st, msg, ep, tk, fu, vastu_auto, img, md: _run_preview_or_build(st, msg, ep, tk, fu, vastu_auto, img, md, False),
+        inputs=[plan_state, chat_in, endpoint_box, token_box, furniture_chk, vastu_auto_chk, ref_img_box, model_box],
         outputs=[exec_output, plan_view_image, view_3d_image, plan_json_box, boq_box, plan_state, vastu_panel],
     )
 
     chat_send.click(
         fn=_chat_turn,
-        inputs=[chat_in, chat_bot, endpoint_box, token_box, furniture_chk, ref_img_box, model_box],
+        inputs=[chat_in, chat_bot, endpoint_box, token_box, furniture_chk, vastu_auto_chk, ref_img_box, model_box],
         outputs=[chat_bot, chat_in, exec_output, plan_view_image, view_3d_image, plan_json_box, boq_box, plan_state, vastu_panel],
     )
     chat_in.submit(
         fn=_chat_turn,
-        inputs=[chat_in, chat_bot, endpoint_box, token_box, furniture_chk, ref_img_box, model_box],
+        inputs=[chat_in, chat_bot, endpoint_box, token_box, furniture_chk, vastu_auto_chk, ref_img_box, model_box],
         outputs=[chat_bot, chat_in, exec_output, plan_view_image, view_3d_image, plan_json_box, boq_box, plan_state, vastu_panel],
     )
 

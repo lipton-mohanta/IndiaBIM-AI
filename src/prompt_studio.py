@@ -81,6 +81,7 @@ def parse_prompt_spec(prompt: str) -> dict[str, Any]:
         "include_cw_hw": include_cw_hw,
         "include_tank_pump_heater": include_tank_pump_heater,
         "include_electrical": include_electrical,
+        "vastu_auto_placement": True,
     }
 
 

@@ -34,6 +34,7 @@ class HouseSpec:
     setback_left_ft: float = 1.5
     setback_right_ft: float = 1.5
     vastu_enabled: bool = False
+    vastu_auto_placement: bool = True
     plot_facing: str = "East"
     assumptions: List[str] = field(default_factory=list)
     disclaimer: str = DISCLAIMER_TEXT
@@ -61,6 +62,7 @@ def validate_and_normalize_spec(raw: Dict[str, Any]) -> Tuple[HouseSpec, List[st
     bedrooms = max(1, min(12, int(raw.get("bedrooms", 3))))
     bathrooms = max(1, int(raw.get("bathrooms", max(2, bedrooms))))
     vastu = bool(raw.get("vastu_enabled", False))
+    vastu_auto = bool(raw.get("vastu_auto_placement", True))
     facing = str(raw.get("plot_facing", "East")).capitalize()
     if facing not in {"North", "South", "East", "West"}:
         facing = "East"
@@ -114,10 +116,187 @@ def validate_and_normalize_spec(raw: Dict[str, Any]) -> Tuple[HouseSpec, List[st
         setback_left_ft=sb_left,
         setback_right_ft=sb_right,
         vastu_enabled=vastu,
+        vastu_auto_placement=vastu_auto,
         plot_facing=facing,
         assumptions=assumptions,
     )
     return spec, notes
+
+
+def compute_vastu_utilities(spec: HouseSpec, plan: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute deterministic Vastu-aligned positions for utilities and pipe paths.
+
+    Returns a dict with utilities, supply/drainage paths, and any adjustment notes.
+    """
+    plot_w = round(spec.plot_width_ft * FT_TO_MM)
+    plot_d = round(spec.plot_depth_ft * FT_TO_MM)
+
+    x0 = round(spec.setback_left_ft * FT_TO_MM)
+    y0 = round(spec.setback_front_ft * FT_TO_MM)
+    x1 = round(plot_w - spec.setback_right_ft * FT_TO_MM)
+    y1 = round(plot_d - spec.setback_rear_ft * FT_TO_MM)
+
+    bw = x1 - x0
+    bd = y1 - y0
+
+    # Vastu zone fractions (cardinal-relative)
+    # Borewell/Sump: North-East quadrant
+    # Overhead Tank: South-West quadrant
+    # Septic Tank / Latrine: North-West or West zone
+    # Supply pipes: from borewell to overhead tank (prefer West/South edges)
+    # Drainage pipes: from latrines/bathrooms to septic tank (prefer North/West edges)
+
+    facing = spec.plot_facing
+    vastu_enabled = spec.vastu_enabled
+    vastu_auto = spec.vastu_auto_placement
+
+    notes: List[str] = []
+
+    if not vastu_enabled or not vastu_auto:
+        return {"enabled": False, "utilities": [], "supply_paths": [], "drainage_paths": [], "notes": ["Vastu auto-placement disabled."]}
+
+    # Check minimum buildable dimensions for reliable placement
+    min_bw = 5000  # 5m
+    min_bd = 6000  # 6m
+    if bw < min_bw or bd < min_bd:
+        notes.append(f"Buildable area ({bw/1000:.1f}m x {bd/1000:.1f}m) is compact; Vastu zones may overlap with building footprint.")
+
+    # Compute utility positions (mm, absolute plot coordinates)
+    utilities = []
+
+    # 1. Borewell / Sump - North-East (use facing to orient)
+    if facing == "North":
+        # North edge is "front" (y1), East is right (x1)
+        bw_x = round(x0 + bw * 0.15)
+        bw_y = round(y0 + bd * 0.85)
+    elif facing == "South":
+        # South edge is "front" (y0), East is right (x1)
+        bw_x = round(x0 + bw * 0.15)
+        bw_y = round(y0 + bd * 0.15)
+    elif facing == "East":
+        # East edge is "front" (x1), North is top (y1)
+        bw_x = round(x0 + bw * 0.85)
+        bw_y = round(y0 + bd * 0.15)
+    else:  # West
+        # West edge is "front" (x0), North is top (y1)
+        bw_x = round(x0 + bw * 0.15)
+        bw_y = round(y0 + bd * 0.15)
+
+    utilities.append({
+        "name": "Borewell/Sump",
+        "type": "borewell",
+        "at": [bw_x, bw_y],
+        "level": "Plot",
+        "zone": "NE",
+        "diameter_mm": 150,
+        "depth_mm": 45000,
+        "notes": "Vastu: North-East (Eshanya) - ideal for water source",
+    })
+
+    # 2. Overhead Tank - South-West
+    if facing == "North":
+        ot_x = round(x0 + bw * 0.85)
+        ot_y = round(y0 + bd * 0.15)
+    elif facing == "South":
+        ot_x = round(x0 + bw * 0.85)
+        ot_y = round(y0 + bd * 0.85)
+    elif facing == "East":
+        ot_x = round(x0 + bw * 0.15)
+        ot_y = round(y0 + bd * 0.85)
+    else:  # West
+        ot_x = round(x0 + bw * 0.85)
+        ot_y = round(y0 + bd * 0.85)
+
+    utilities.append({
+        "name": "Overhead Water Tank",
+        "type": "overhead_tank",
+        "at": [ot_x, ot_y],
+        "level": "Terrace/Roof",
+        "zone": "SW",
+        "capacity_litres": 2000,
+        "notes": "Vastu: South-West (Nairutya) - ideal for overhead storage",
+    })
+
+    # 3. Septic Tank - North-West or West
+    if facing == "North":
+        st_x = round(x0 + bw * 0.15)
+        st_y = round(y0 + bd * 0.15)
+    elif facing == "South":
+        st_x = round(x0 + bw * 0.85)
+        st_y = round(y0 + bd * 0.85)
+    elif facing == "East":
+        st_x = round(x0 + bw * 0.15)
+        st_y = round(y0 + bd * 0.85)
+    else:  # West
+        st_x = round(x0 + bw * 0.15)
+        st_y = round(y0 + bd * 0.15)
+
+    utilities.append({
+        "name": "Septic Tank",
+        "type": "septic_tank",
+        "at": [st_x, st_y],
+        "level": "Plot",
+        "zone": "NW",
+        "capacity_litres": 3000,
+        "notes": "Vastu: North-West (Vayavya) or West - ideal for waste treatment",
+    })
+
+    # 4. Latrine/WC positions - derived from bathroom locations on each floor
+    latrines = []
+    for s_idx, st in enumerate(plan.get("storeys", []), 1):
+        for rm in st.get("rooms", []):
+            if rm.get("kind") == "bath":
+                latrines.append({
+                    "name": f"{rm['name']} WC",
+                    "type": "latrine",
+                    "at": rm.get("center", [0, 0]),
+                    "level": st["level_name"],
+                    "room_number": rm.get("number"),
+                    "notes": f"Vastu: WC in {facing} bathroom - prefers NW/West zone",
+                })
+
+    # Supply pipe path: borewell -> pump -> overhead tank
+    # Run along West or South boundary of buildable area
+    supply_paths = [{
+        "system": "supply_cw",
+        "name": "Cold Water Supply",
+        "points": [
+            [bw_x, bw_y],  # borewell
+            [x0, bw_y],    # to West edge
+            [x0, ot_y],    # up/down to tank Y
+            [ot_x, ot_y],  # to overhead tank
+        ],
+        "diameter_mm": 25,
+        "material": "CPVC",
+        "notes": "Supply: borewell → pump → overhead tank (routed along West/South edge)",
+    }]
+
+    # Drainage pipe paths: each latrine/bathroom -> septic tank
+    drainage_paths = []
+    for lat in latrines:
+        lx, ly = lat["at"]
+        drainage_paths.append({
+            "system": "drainage",
+            "name": f"Drainage - {lat['name']}",
+            "points": [
+                [lx, ly],     # latrine
+                [lx, st_y],   # horizontal to septic Y
+                [st_x, st_y], # to septic tank
+            ],
+            "diameter_mm": 110,
+            "material": "PVC",
+            "notes": f"Drainage: {lat['name']} → septic tank (routed along North/West edge)",
+        })
+
+    return {
+        "enabled": True,
+        "facing": facing,
+        "utilities": utilities,
+        "latrines": latrines,
+        "supply_paths": supply_paths,
+        "drainage_paths": drainage_paths,
+        "notes": notes,
+    }
 
 
 def generate_parametric_plan(spec: HouseSpec) -> Dict[str, Any]:
@@ -290,6 +469,8 @@ def generate_parametric_plan(spec: HouseSpec) -> Dict[str, Any]:
         "at": [round(x1 - 1000), round(y1 - 1000)],
     })
 
+    vastu_utils = compute_vastu_utilities(spec, {"storeys": storeys_plan})
+
     return {
         "plot_mm": {"width": plot_w, "depth": plot_d},
         "buildable_box_mm": {"x0": x0, "y0": y0, "x1": x1, "y1": y1, "width": bw, "depth": bd},
@@ -299,4 +480,5 @@ def generate_parametric_plan(spec: HouseSpec) -> Dict[str, Any]:
         "equipment": equipment_plan,
         "nbc_warnings": nbc_warnings,
         "disclaimer": spec.disclaimer,
+        "vastu_utilities": vastu_utils,
     }
